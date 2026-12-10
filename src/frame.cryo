@@ -1,0 +1,174 @@
+///! Reading what compressed data says about itself, without decompressing
+///! it: the size of its content, the dictionary it needs, where a frame
+///! ends.
+///!
+///! ```cryo
+///! import Zstd::{ FrameHeader, ZstdError };
+///! import std::core::slice::{ Slice };
+///!
+///! // Whether `data` holds a frame whose content is at most `limit` bytes.
+///! function fits(data: &Slice<u8>, limit: u64) -> Result<boolean, ZstdError> {
+///!     const header: FrameHeader = FrameHeader::parse(data)?;
+///!     match (header.content_size) {
+///!         Option::Some(size) => { return Result::Ok(size <= limit); }
+///!         Option::None => { return Result::Ok(false); }
+///!     }
+///! }
+///! ```
+
+namespace Zstd::frame;
+
+import std::core::option::{ Option };
+import std::core::slice::{ Slice };
+
+import Zstd::ffi;
+import Zstd::error::{ ZstdError };
+
+/// The first four bytes of every zstd frame, read little-endian.
+public const FRAME_MAGIC: u32 = 4247762216;
+
+/// The first four bytes of a skippable frame, read little-endian, are
+/// this with any value in the low four bits.
+public const SKIPPABLE_FRAME_MAGIC: u32 = 407710288;
+
+/// What the header at the start of a frame records.
+public type struct FrameHeader {
+    /// The size of the frame's content, when the header records it.
+    public content_size: Option<u64>;
+    /// The window the frame's matches reach back over, which a
+    /// decompressor must hold in memory; for a skippable frame, 0.
+    public window_size: u64;
+    /// The largest block in the frame.
+    public block_size_max: u32;
+    /// The ID of the dictionary the frame was compressed with, when it
+    /// records one.
+    public dictionary_id: Option<u32>;
+    /// Whether the frame ends with a checksum of its content.
+    public has_checksum: boolean;
+    /// Whether it is a skippable frame, holding data zstd passes over.
+    public is_skippable: boolean;
+    /// The length of the header itself, in bytes.
+    public header_size: u32;
+
+    /// Read the header of the frame at the start of `data`. Fails with
+    /// `ZstdError::NotAFrame` when `data` does not begin with one, and
+    /// `ZstdError::IncompleteFrame` when it holds too little of the header.
+    public static parse(data: &Slice<u8>) -> Result<FrameHeader, ZstdError> {
+        if (!is_frame(data)) {
+            if (data.length() < 4) {
+                return Result::Err(ZstdError::IncompleteFrame(data.length() as u64));
+            }
+            return Result::Err(ZstdError::NotAFrame);
+        }
+        mut raw: ffi::ZSTD_FrameHeader = ffi::ZSTD_FrameHeader {
+            frameContentSize: 0,
+            windowSize: 0,
+            blockSizeMax: 0,
+            frameType: ffi::ZSTD_FrameType_e::ZSTD_frame,
+            headerSize: 0,
+            dictID: 0,
+            checksumFlag: 0,
+            _reserved1: 0,
+            _reserved2: 0
+        };
+        const needed: u64 = ZstdError::check(ffi::ZSTD_getFrameHeader(&raw, data.as_pointer() as const void*,
+                                                                       data.length() as u64))?;
+        if (needed != 0) {
+            return Result::Err(ZstdError::IncompleteFrame(data.length() as u64));
+        }
+        mut content_size: Option<u64> = Option::None;
+        if (raw.frameContentSize != ffi::ZSTD_CONTENTSIZE_UNKNOWN) {
+            content_size = Option::Some(raw.frameContentSize);
+        }
+        mut dictionary_id: Option<u32> = Option::None;
+        if (raw.dictID != 0) {
+            dictionary_id = Option::Some(raw.dictID);
+        }
+        return Result::Ok(FrameHeader {
+            content_size: content_size,
+            window_size: raw.windowSize,
+            block_size_max: raw.blockSizeMax,
+            dictionary_id: dictionary_id,
+            has_checksum: raw.checksumFlag != 0,
+            is_skippable: raw.frameType == ffi::ZSTD_FrameType_e::ZSTD_skippableFrame,
+            header_size: raw.headerSize
+        });
+    }
+}
+
+/// The magic number at the start of `data`, if it has four bytes.
+function leading_magic(data: &Slice<u8>) -> Option<u32> {
+    if (data.length() < 4) {
+        return Option::None;
+    }
+    const bytes: u8* = data.as_pointer();
+    return Option::Some((bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16) | ((bytes[3] as u32) << 24));
+}
+
+/// Whether `data` begins with a zstd frame or a skippable frame. Only the
+/// magic number is checked: the frame may still be damaged.
+public function is_frame(data: &Slice<u8>) -> boolean {
+    return match (leading_magic(data)) {
+        Option::Some(magic) => { magic == FRAME_MAGIC || (magic & 4294967280) == SKIPPABLE_FRAME_MAGIC }
+        Option::None => { false }
+    };
+}
+
+/// Whether `data` begins with a skippable frame.
+public function is_skippable_frame(data: &Slice<u8>) -> boolean {
+    return match (leading_magic(data)) {
+        Option::Some(magic) => { (magic & 4294967280) == SKIPPABLE_FRAME_MAGIC }
+        Option::None => { false }
+    };
+}
+
+/// The size of the content of the frame at the start of `data`: `None`
+/// when the frame does not record it (as a streaming writer's frame may
+/// not), 0 for a skippable frame.
+public function frame_content_size(data: &Slice<u8>) -> Result<Option<u64>, ZstdError> {
+    const header: FrameHeader = FrameHeader::parse(data)?;
+    if (header.is_skippable) {
+        return Result::Ok(Option::Some(0));
+    }
+    return Result::Ok(header.content_size);
+}
+
+/// The length of the frame at the start of `data`, compressed: where the
+/// next frame, or other data, begins. `data` must hold the whole frame.
+public function frame_compressed_size(data: &Slice<u8>) -> Result<u64, ZstdError> {
+    if (!is_frame(data)) {
+        if (data.length() < 4) {
+            return Result::Err(ZstdError::IncompleteFrame(data.length() as u64));
+        }
+        return Result::Err(ZstdError::NotAFrame);
+    }
+    return ZstdError::check(ffi::ZSTD_findFrameCompressedSize(data.as_pointer() as const void*, data.length() as u64));
+}
+
+/// The size `data` decompresses to: the content sizes of all its frames,
+/// one after another, added up. `None` when any frame does not record its
+/// size. `data` must hold whole frames and nothing else.
+public function decompressed_size(data: &Slice<u8>) -> Result<Option<u64>, ZstdError> {
+    mut total: u64 = 0;
+    mut offset: i64 = 0;
+    while (offset < data.length()) {
+        const rest: &Slice<u8> = data.subslice(offset, data.length());
+        const length: u64 = frame_compressed_size(rest)?;
+        match (frame_content_size(rest)?) {
+            Option::Some(size) => { total = total + size; }
+            Option::None => { return Result::Ok(Option::None); }
+        }
+        offset = offset + (length as i64);
+    }
+    return Result::Ok(Option::Some(total));
+}
+
+/// The ID of the dictionary the frame at the start of `data` needs, or
+/// `None` when it needs none or does not record it.
+public function frame_dictionary_id(data: &Slice<u8>) -> Option<u32> {
+    const id: u32 = ffi::ZSTD_getDictID_fromFrame(data.as_pointer() as const void*, data.length() as u64);
+    if (id == 0) {
+        return Option::None;
+    }
+    return Option::Some(id);
+}

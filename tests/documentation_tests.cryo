@@ -1,0 +1,158 @@
+![config(testing)]
+namespace documentation_tests;
+
+// The examples in the library's documentation, compiled and run, so a
+// change that breaks one is caught here.
+
+import Zstd;
+import Zstd::{ CompressionDictionary, Compressor, DecompressionDictionary, Decoder, Decompressor, Encoder, ErrorCode,
+               FrameHeader, ZstdError };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::slice::{ Slice };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::io::error::{ IoError };
+import std::io::traits::{ Read, Write };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+// lib.cryo
+function round_trip(text: Str) -> Result<boolean, ZstdError> {
+    const compressed: Array<u8> = Zstd::compress(text.as_bytes(), Zstd::DEFAULT_LEVEL)?;
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice())?;
+    return Result::Ok(restored.as_slice() == text.as_bytes());
+}
+
+// error.cryo
+function restore(compressed: &Slice<u8>) -> Result<Option<Array<u8>>, ZstdError> {
+    match (Zstd::decompress(compressed)) {
+        Result::Ok(data) => { return Result::Ok(Option::Some(data)); }
+        Result::Err(error) => {
+            if (error.is_corrupt_input()) {
+                return Result::Ok(Option::None);
+            }
+            return Result::Err(error);
+        }
+    }
+}
+
+// compressor.cryo
+function compress_all(messages: &Array<Str>) -> Result<Array<Array<u8>>, ZstdError> {
+    mut compressor: Compressor = Compressor::with_level(9)?;
+    compressor.set_checksum(true)?;
+    mut frames: Array<Array<u8>> = Array::new();
+    for (message in messages.iterate_references()) {
+        frames.push(compressor.compress(message.as_bytes())?);
+    }
+    return Result::Ok(frames);
+}
+
+// decompressor.cryo
+function read_upload(body: &Slice<u8>) -> Result<Array<u8>, ZstdError> {
+    mut decompressor: Decompressor = Decompressor::new()?;
+    return decompressor.decompress_with_limit(body, 1024 * 1024);
+}
+
+// dictionary.cryo
+function round_trip_with_dictionary(samples: &Array<Array<u8>>, record: &Slice<u8>) -> Result<Array<u8>, ZstdError> {
+    const trained: Array<u8> = Zstd::train_dictionary(samples, 16 * 1024)?;
+    const for_compression: CompressionDictionary = CompressionDictionary::new(trained.as_slice(), 3)?;
+    const for_decompression: DecompressionDictionary = DecompressionDictionary::new(trained.as_slice())?;
+
+    mut compressor: Compressor = Compressor::new()?;
+    compressor.use_dictionary(&for_compression)?;
+    const compressed: Array<u8> = compressor.compress(record)?;
+
+    mut decompressor: Decompressor = Decompressor::new()?;
+    decompressor.use_dictionary(&for_decompression)?;
+    return decompressor.decompress(compressed.as_slice());
+}
+
+// frame.cryo
+function fits(data: &Slice<u8>, limit: u64) -> Result<boolean, ZstdError> {
+    const header: FrameHeader = FrameHeader::parse(data)?;
+    match (header.content_size) {
+        Option::Some(size) => { return Result::Ok(size <= limit); }
+        Option::None => { return Result::Ok(false); }
+    }
+}
+
+// stream.cryo
+function save(path: Path, data: &Slice<u8>) -> Result<(), IoError> {
+    mut file: File = File::create(path)?;
+    mut encoder: Encoder<File> = Encoder::new(&file, 19)?;
+    encoder.write(data)?;
+    return encoder.finish();
+}
+
+function load(path: Path) -> Result<Array<u8>, IoError> {
+    mut file: File = File::open(path)?;
+    mut decoder: Decoder<File> = Decoder::new(&file)?;
+    mut data: Array<u8> = Array::new();
+    decoder.read_to_end(&data)?;
+    return Result::Ok(data);
+}
+
+![test]
+function the_library_example_round_trips() -> Result<(), TestError> {
+    return expect_true(round_trip("documentation that compresses itself").unwrap(), "round trip");
+}
+
+![test]
+function the_error_example_tells_damage_apart() -> Result<(), TestError> {
+    const good: Array<u8> = Zstd::compress(Str::new("intact").as_bytes(), 3).unwrap();
+    expect_true(restore(good.as_slice()).unwrap().is_some(), "intact data comes back")?;
+    return expect_true(restore(Str::new("not zstd").as_bytes()).unwrap().is_none(), "damage is None");
+}
+
+![test]
+function the_compressor_example_makes_a_frame_each() -> Result<(), TestError> {
+    mut messages: Array<Str> = Array::new();
+    messages.push("first");
+    messages.push("second");
+    const frames: Array<Array<u8>> = compress_all(&messages).unwrap();
+    expect_equal(frames.length(), 2 as i64)?;
+    return expect_true(FrameHeader::parse(frames.get_reference(1).unwrap().as_slice()).unwrap().has_checksum, "checksummed");
+}
+
+![test]
+function the_decompressor_example_enforces_its_limit() -> Result<(), TestError> {
+    mut big: Array<u8> = Array::new();
+    big.resize(2 * 1024 * 1024, 7);
+    const compressed: Array<u8> = Zstd::compress(big.as_slice(), 3).unwrap();
+    return expect_equal(read_upload(compressed.as_slice()).unwrap_err(), ZstdError::SizeLimitExceeded(1024 * 1024));
+}
+
+![test]
+function the_dictionary_example_round_trips() -> Result<(), TestError> {
+    mut samples: Array<Array<u8>> = Array::new();
+    for (index in 0..3000) {
+        const text: String = f"{{\"user\": {index}, \"plan\": \"p{index % 4}\", \"region\": \"r{index % 9}\", \"seats\": {index % 50}}}";
+        mut bytes: Array<u8> = Array::new();
+        bytes.append(text.as_str().as_bytes());
+        samples.push(bytes);
+    }
+    const record: Str = "{\"user\": 99999, \"plan\": \"p2\", \"region\": \"r4\", \"seats\": 12}";
+    const restored: Array<u8> = round_trip_with_dictionary(&samples, record.as_bytes()).unwrap();
+    return expect_true(restored.as_slice() == record.as_bytes(), "round trip");
+}
+
+![test]
+function the_frame_example_reads_the_size() -> Result<(), TestError> {
+    const compressed: Array<u8> = Zstd::compress(Str::new("0123456789").as_bytes(), 3).unwrap();
+    expect_true(fits(compressed.as_slice(), 10).unwrap(), "10 bytes fit in 10")?;
+    return expect_false(fits(compressed.as_slice(), 9).unwrap(), "but not in 9");
+}
+
+![test]
+function the_stream_example_saves_and_loads() -> Result<(), TestError> {
+    const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+    const path: PathBuf = directory.path().join("saved.zst");
+    const text: Str = "saved through an encoder, loaded through a decoder";
+    save(path.as_path(), text.as_bytes())?;
+    const loaded: Array<u8> = load(path.as_path())?;
+    return expect_true(loaded.as_slice() == text.as_bytes(), "round trip");
+}

@@ -1,0 +1,293 @@
+![config(testing)]
+namespace stream_tests;
+
+import Zstd;
+import Zstd::{ CompressionDictionary, Compressor, Decoder, DecompressionDictionary, Decompressor, Encoder, ZstdError };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::core::slice::{ Slice };
+import std::fs::file::{ File };
+import std::fs::path::{ PathBuf };
+import std::fs::temporary::{ TemporaryDirectory };
+import std::io::cursor::{ Cursor };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ Read, Write };
+import std::test::assert::{ expect_equal, expect_true };
+import std::test::error::{ TestError };
+
+/// `length` bytes of text-like data: compressible, but not one byte repeated.
+function sample(length: i64) -> Array<u8> {
+    const words: Str = "streams pass any amount of data through a buffer of fixed size ";
+    mut data: Array<u8> = Array::with_capacity(length);
+    mut index: i64 = 0;
+    while (index < length) {
+        data.push(words.as_bytes()[(index * 3 + index / 101) % words.length()]);
+        index++;
+    }
+    return data;
+}
+
+/// Everything `bytes` decompress to through a `Decoder`.
+function decode_all(bytes: &Slice<u8>) -> Result<Array<u8>, IoError> {
+    mut copy: Array<u8> = Array::new();
+    copy.append(bytes);
+    mut source: Cursor = Cursor::new(copy);
+    mut decoder: Decoder<Cursor> = Decoder::new(&source)?;
+    mut restored: Array<u8> = Array::new();
+    decoder.read_to_end(&restored)?;
+    return Result::Ok(restored);
+}
+
+![test]
+function an_encoder_writes_one_frame() -> Result<(), TestError> {
+    const data: Array<u8> = sample(400000);
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut encoder: Encoder<Cursor> = Encoder::new(&sink, 3)?;
+        encoder.write(data.as_slice())?;
+        encoder.finish()?;
+    }
+    const compressed: Array<u8> = sink.into_inner();
+    expect_true(compressed.length() < data.length() / 4, "compressed")?;
+    expect_equal(Zstd::frame_compressed_size(compressed.as_slice()).unwrap(), compressed.length() as u64)?;
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip");
+}
+
+![test]
+function many_small_writes_make_the_same_content() -> Result<(), TestError> {
+    const data: Array<u8> = sample(100000);
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut encoder: Encoder<Cursor> = Encoder::new(&sink, 3)?;
+        mut offset: i64 = 0;
+        while (offset < data.length()) {
+            mut end: i64 = offset + 37;
+            if (end > data.length()) { end = data.length(); }
+            encoder.write(data.as_slice().subslice(offset, end))?;
+            offset = end;
+        }
+        encoder.finish()?;
+    }
+    const restored: Array<u8> = Zstd::decompress(sink.into_inner().as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip");
+}
+
+![test]
+function a_decoder_reads_back_what_was_compressed() -> Result<(), TestError> {
+    const data: Array<u8> = sample(700000);
+    const compressed: Array<u8> = Zstd::compress(data.as_slice(), 5).unwrap();
+    const restored: Array<u8> = decode_all(compressed.as_slice())?;
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip");
+}
+
+![test]
+function a_decoder_reads_a_byte_at_a_time() -> Result<(), TestError> {
+    const data: Array<u8> = sample(5000);
+    const compressed: Array<u8> = Zstd::compress(data.as_slice(), 3).unwrap();
+    mut source: Cursor = Cursor::new(compressed);
+    mut decoder: Decoder<Cursor> = Decoder::new(&source)?;
+    mut restored: Array<u8> = Array::new();
+    loop {
+        match (decoder.read_byte()?) {
+            Option::Some(byte) => { restored.push(byte); }
+            Option::None => { break; }
+        }
+    }
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip");
+}
+
+![test]
+function a_decoder_joins_several_frames() -> Result<(), TestError> {
+    mut joined: Array<u8> = Zstd::compress(Str::new("one, ").as_bytes(), 3).unwrap();
+    joined.append(Zstd::compress(Str::new("two, ").as_bytes(), 3).unwrap().as_slice());
+    joined.append(Zstd::compress(Str::new("three").as_bytes(), 3).unwrap().as_slice());
+    const restored: Array<u8> = decode_all(joined.as_slice())?;
+    return expect_true(restored.as_slice() == Str::new("one, two, three").as_bytes(), "contents joined");
+}
+
+![test]
+function an_empty_source_is_empty_data() -> Result<(), TestError> {
+    const empty: Array<u8> = Array::new();
+    const restored: Array<u8> = decode_all(empty.as_slice())?;
+    return expect_equal(restored.length(), 0 as i64);
+}
+
+![test]
+function a_truncated_stream_is_an_unexpected_end() -> Result<(), TestError> {
+    const data: Array<u8> = sample(60000);
+    const compressed: Array<u8> = Zstd::compress(data.as_slice(), 3).unwrap();
+    mut cut: Array<u8> = Array::new();
+    cut.append(compressed.as_slice().subslice(0, compressed.length() - 20));
+    const kept: u64 = cut.length() as u64;
+    mut source: Cursor = Cursor::new(cut);
+    mut decoder: Decoder<Cursor> = Decoder::new(&source)?;
+    mut restored: Array<u8> = Array::new();
+    const error: IoError = decoder.read_to_end(&restored).unwrap_err();
+    expect_true(error.kind == IoErrorKind::UnexpectedEof, "an unexpected end")?;
+    return expect_equal(decoder.last_error(), Option::Some(ZstdError::IncompleteFrame(kept)));
+}
+
+![test]
+function damaged_data_is_invalid_data() -> Result<(), TestError> {
+    const text: Str = "this is not zstd at all, just text";
+    const result: Result<Array<u8>, IoError> = decode_all(text.as_bytes());
+    return expect_true(result.unwrap_err().kind == IoErrorKind::InvalidData, "invalid data");
+}
+
+![test]
+function flush_makes_what_was_written_readable() -> Result<(), TestError> {
+    mut sink: Cursor = Cursor::empty();
+    mut encoder: Encoder<Cursor> = Encoder::new(&sink, 3)?;
+    encoder.write(Str::new("first part"))?;
+    encoder.flush()?;
+    mut so_far: Array<u8> = Array::new();
+    so_far.append(encoder.get_reference().as_bytes());
+
+    // The frame is not finished, but everything written so far decodes.
+    mut copy: Array<u8> = Array::new();
+    copy.append(so_far.as_slice());
+    mut source: Cursor = Cursor::new(copy);
+    mut decoder: Decoder<Cursor> = Decoder::new(&source)?;
+    mut buffer: [u8; 64] = [0; 64];
+    const count: i64 = decoder.read(&buffer)?;
+    const whole: &Slice<u8> = &buffer;
+    return expect_true(whole.subslice(0, count) == Str::new("first part").as_bytes(), "the flushed part");
+}
+
+![test]
+function dropping_an_encoder_finishes_the_frame() -> Result<(), TestError> {
+    const data: Array<u8> = sample(3000);
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut encoder: Encoder<Cursor> = Encoder::new(&sink, 3)?;
+        encoder.write(data.as_slice())?;
+    }
+    const restored: Array<u8> = Zstd::decompress(sink.into_inner().as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "a whole frame");
+}
+
+![test]
+function writing_after_finish_starts_a_new_frame() -> Result<(), TestError> {
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut encoder: Encoder<Cursor> = Encoder::new(&sink, 3)?;
+        encoder.write(Str::new("one "))?;
+        encoder.finish()?;
+        encoder.write(Str::new("two"))?;
+        encoder.finish()?;
+    }
+    const compressed: Array<u8> = sink.into_inner();
+    expect_true(Zstd::frame_compressed_size(compressed.as_slice()).unwrap() < compressed.length() as u64, "two frames")?;
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == Str::new("one two").as_bytes(), "both frames");
+}
+
+![test]
+function a_pledged_size_is_recorded() -> Result<(), TestError> {
+    const data: Array<u8> = sample(12345);
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_pledged_size(12345).unwrap();
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut encoder: Encoder<Cursor> = Encoder::with_compressor(&sink, compressor);
+        encoder.write(data.as_slice())?;
+        encoder.finish()?;
+    }
+    const compressed: Array<u8> = sink.into_inner();
+    return expect_equal(Zstd::frame_content_size(compressed.as_slice()).unwrap(), Option::Some(12345 as u64));
+}
+
+![test]
+function a_broken_pledge_fails_the_frame() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_pledged_size(100).unwrap();
+    mut sink: Cursor = Cursor::empty();
+    mut encoder: Encoder<Cursor> = Encoder::with_compressor(&sink, compressor);
+    encoder.write(Str::new("far fewer than a hundred bytes"))?;
+    expect_true(encoder.finish().is_err(), "the frame is refused")?;
+    return expect_equal(encoder.last_error().unwrap().code(), Option::Some(Zstd::ErrorCode::SourceSizeWrong));
+}
+
+![test]
+function a_large_window_needs_a_raised_limit() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_window_log(28).unwrap();
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut encoder: Encoder<Cursor> = Encoder::with_compressor(&sink, compressor);
+        encoder.write(sample(1000).as_slice())?;
+        encoder.finish()?;
+    }
+    const compressed: Array<u8> = sink.into_inner();
+    const refused: ZstdError = Zstd::decompress(compressed.as_slice()).unwrap_err();
+    expect_equal(refused.code(), Option::Some(Zstd::ErrorCode::WindowTooLarge))?;
+
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    decompressor.set_window_log_max(28).unwrap();
+    const restored: Array<u8> = decompressor.decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == sample(1000).as_slice(), "accepted with the limit raised");
+}
+
+![test]
+function streams_use_dictionaries() -> Result<(), TestError> {
+    const content: Str = "shared history the frames are compressed against ";
+    const for_compression: CompressionDictionary = CompressionDictionary::new(content.as_bytes(), 3).unwrap();
+    const for_decompression: DecompressionDictionary = DecompressionDictionary::new(content.as_bytes()).unwrap();
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.use_dictionary(&for_compression).unwrap();
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut encoder: Encoder<Cursor> = Encoder::with_compressor(&sink, compressor);
+        encoder.write(Str::new("shared history, compressed against it"))?;
+        encoder.finish()?;
+    }
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    decompressor.use_dictionary(&for_decompression).unwrap();
+    mut source: Cursor = Cursor::new(sink.into_inner());
+    mut decoder: Decoder<Cursor> = Decoder::with_decompressor(&source, decompressor);
+    mut restored: Array<u8> = Array::new();
+    decoder.read_to_end(&restored)?;
+    return expect_true(restored.as_slice() == Str::new("shared history, compressed against it").as_bytes(), "round trip");
+}
+
+![test]
+function streams_through_a_file() -> Result<(), TestError> {
+    const directory: TemporaryDirectory = TemporaryDirectory::create()?;
+    const path: PathBuf = directory.path().join("data.zst");
+    const data: Array<u8> = sample(250000);
+    {
+        mut file: File = File::create(path.as_path())?;
+        mut encoder: Encoder<File> = Encoder::new(&file, 9)?;
+        encoder.write(data.as_slice())?;
+        encoder.finish()?;
+    }
+    mut file: File = File::open(path.as_path())?;
+    mut decoder: Decoder<File> = Decoder::new(&file)?;
+    mut restored: Array<u8> = Array::new();
+    decoder.read_to_end(&restored)?;
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip through a file");
+}
+
+![test]
+function encoders_stack_on_decoders() -> Result<(), TestError> {
+    // Decompress one stream straight into a new compressed one.
+    const data: Array<u8> = sample(90000);
+    const first: Array<u8> = Zstd::compress(data.as_slice(), 1).unwrap();
+    mut source: Cursor = Cursor::new(first);
+    mut sink: Cursor = Cursor::empty();
+    {
+        mut decoder: Decoder<Cursor> = Decoder::new(&source)?;
+        mut encoder: Encoder<Cursor> = Encoder::new(&sink, 19)?;
+        mut chunk: [u8; 1000] = [0; 1000];
+        const buffer: mut &Slice<u8> = &chunk;
+        loop {
+            const count: i64 = decoder.read(buffer)?;
+            if (count == 0) { break; }
+            encoder.write(buffer.subslice(0, count))?;
+        }
+        encoder.finish()?;
+    }
+    const restored: Array<u8> = Zstd::decompress(sink.into_inner().as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip");
+}

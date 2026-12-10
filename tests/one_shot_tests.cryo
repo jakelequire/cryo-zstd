@@ -1,0 +1,145 @@
+![config(testing)]
+namespace one_shot_tests;
+
+import Zstd;
+import Zstd::{ ErrorCode, ZstdError };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::test::assert::{ expect_equal, expect_true };
+import std::test::error::{ TestError };
+
+/// `length` bytes of text-like data: compressible, but not one byte repeated.
+function sample(length: i64) -> Array<u8> {
+    const words: Str = "the quick brown fox jumps over the lazy dog while zstd squeezes every repeated phrase ";
+    mut data: Array<u8> = Array::with_capacity(length);
+    mut index: i64 = 0;
+    while (index < length) {
+        data.push(words.as_bytes()[(index * 7 + index / 97) % words.length()]);
+        index++;
+    }
+    return data;
+}
+
+![test]
+function round_trips_text() -> Result<(), TestError> {
+    const text: Str = "hello hello hello hello hello zstd";
+    const compressed: Array<u8> = Zstd::compress(text.as_bytes(), Zstd::DEFAULT_LEVEL).unwrap();
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == text.as_bytes(), "the same bytes come back");
+}
+
+![test]
+function round_trips_empty_input() -> Result<(), TestError> {
+    const empty: Array<u8> = Array::new();
+    const compressed: Array<u8> = Zstd::compress(empty.as_slice(), Zstd::DEFAULT_LEVEL).unwrap();
+    expect_true(compressed.length() > 0, "an empty input still makes a frame")?;
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_equal(restored.length(), 0 as i64);
+}
+
+![test]
+function round_trips_at_every_kind_of_level() -> Result<(), TestError> {
+    const data: Array<u8> = sample(300000);
+    const levels: [i32; 6] = [-5, 1, 3, 9, 19, 22];
+    for (level in levels) {
+        const compressed: Array<u8> = Zstd::compress(data.as_slice(), level).unwrap();
+        expect_true(compressed.length() < data.length() / 4, "repetitive data shrinks")?;
+        const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+        expect_true(restored.as_slice() == data.as_slice(), "round trip")?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function higher_levels_compress_smaller() -> Result<(), TestError> {
+    const data: Array<u8> = sample(200000);
+    const fast: Array<u8> = Zstd::compress(data.as_slice(), -5).unwrap();
+    const strong: Array<u8> = Zstd::compress(data.as_slice(), 19).unwrap();
+    return expect_true(strong.length() < fast.length(), "level 19 beats level -5");
+}
+
+![test]
+function levels_past_the_maximum_are_clamped() -> Result<(), TestError> {
+    const data: Array<u8> = sample(1000);
+    const compressed: Array<u8> = Zstd::compress(data.as_slice(), Zstd::max_level() + 50).unwrap();
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip");
+}
+
+![test]
+function reports_the_level_range() -> Result<(), TestError> {
+    expect_true(Zstd::min_level() < 0, "negative levels exist")?;
+    return expect_equal(Zstd::max_level(), 22);
+}
+
+![test]
+function decompresses_concatenated_frames_as_one() -> Result<(), TestError> {
+    const first: Str = "first frame, ";
+    const second: Str = "second frame";
+    mut joined: Array<u8> = Zstd::compress(first.as_bytes(), 3).unwrap();
+    joined.append(Zstd::compress(second.as_bytes(), 3).unwrap().as_slice());
+    const restored: Array<u8> = Zstd::decompress(joined.as_slice()).unwrap();
+    const expected: Str = "first frame, second frame";
+    return expect_true(restored.as_slice() == expected.as_bytes(), "contents joined");
+}
+
+![test]
+function a_limit_the_output_fits_is_accepted() -> Result<(), TestError> {
+    const data: Array<u8> = sample(100000);
+    const compressed: Array<u8> = Zstd::compress(data.as_slice(), 3).unwrap();
+    const restored: Array<u8> = Zstd::decompress_with_limit(compressed.as_slice(), 100000).unwrap();
+    return expect_equal(restored.length(), 100000 as i64);
+}
+
+![test]
+function a_limit_the_output_exceeds_is_refused() -> Result<(), TestError> {
+    const data: Array<u8> = sample(100000);
+    const compressed: Array<u8> = Zstd::compress(data.as_slice(), 3).unwrap();
+    const result: Result<Array<u8>, ZstdError> = Zstd::decompress_with_limit(compressed.as_slice(), 99999);
+    return expect_equal(result.unwrap_err(), ZstdError::SizeLimitExceeded(99999));
+}
+
+![test]
+function data_that_is_not_zstd_is_refused() -> Result<(), TestError> {
+    const text: Str = "this was never compressed";
+    const error: ZstdError = Zstd::decompress(text.as_bytes()).unwrap_err();
+    expect_equal(error.code(), Option::Some(ErrorCode::UnknownFrameFormat))?;
+    return expect_true(error.is_corrupt_input(), "the input is at fault");
+}
+
+![test]
+function a_truncated_frame_is_refused() -> Result<(), TestError> {
+    const data: Array<u8> = sample(50000);
+    const compressed: Array<u8> = Zstd::compress(data.as_slice(), 3).unwrap();
+    const cut: i64 = compressed.length() - 10;
+    const error: ZstdError = Zstd::decompress(compressed.as_slice().subslice(0, cut)).unwrap_err();
+    return expect_equal(error, ZstdError::IncompleteFrame(cut as u64));
+}
+
+![test]
+function empty_data_is_an_incomplete_frame() -> Result<(), TestError> {
+    const empty: Array<u8> = Array::new();
+    return expect_equal(Zstd::decompress(empty.as_slice()).unwrap_err(), ZstdError::IncompleteFrame(0));
+}
+
+![test]
+function the_bound_holds_the_worst_case() -> Result<(), TestError> {
+    // Bytes with no pattern grow a little when compressed.
+    mut noise: Array<u8> = Array::with_capacity(4096);
+    mut state: u32 = 2463534242;
+    for (_ in 0..4096) {
+        state = state ^ (state << 13);
+        state = state ^ (state >> 17);
+        state = state ^ (state << 5);
+        noise.push((state & 255) as u8);
+    }
+    const compressed: Array<u8> = Zstd::compress(noise.as_slice(), 19).unwrap();
+    expect_true(compressed.length() > noise.length(), "noise does not compress")?;
+    return expect_true(compressed.length() <= Zstd::compress_bound(noise.length()), "within the bound");
+}
+
+![test]
+function reports_the_linked_version() -> Result<(), TestError> {
+    expect_true(Zstd::zstd_version() == "1.6.0", "version text")?;
+    return expect_equal(Zstd::zstd_version_number(), 10600 as u32);
+}

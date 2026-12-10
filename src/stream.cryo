@@ -1,0 +1,295 @@
+///! Streaming: compress what is written to an `Encoder` into another
+///! writer, and decompress what is read from a `Decoder` out of another
+///! reader, a buffer at a time, so data of any size passes through in
+///! constant memory.
+///!
+///! Both work over the standard library's `Read` and `Write` traits, and
+///! are those traits themselves, so they stack with files, sockets,
+///! `BufferedReader` and each other. Like the standard library's buffered
+///! streams they borrow the reader or writer under them, which must
+///! outlive them.
+///!
+///! ```cryo
+///! import Zstd::{ Decoder, Encoder };
+///! import std::collections::array::{ Array };
+///! import std::core::slice::{ Slice };
+///! import std::fs::file::{ File };
+///! import std::fs::path::{ Path };
+///! import std::io::error::{ IoError };
+///! import std::io::traits::{ Read, Write };
+///!
+///! function save(path: Path, data: &Slice<u8>) -> Result<(), IoError> {
+///!     mut file: File = File::create(path)?;
+///!     mut encoder: Encoder<File> = Encoder::new(&file, 19)?;
+///!     encoder.write(data)?;
+///!     return encoder.finish();
+///! }
+///!
+///! function load(path: Path) -> Result<Array<u8>, IoError> {
+///!     mut file: File = File::open(path)?;
+///!     mut decoder: Decoder<File> = Decoder::new(&file)?;
+///!     mut data: Array<u8> = Array::new();
+///!     decoder.read_to_end(&data)?;
+///!     return Result::Ok(data);
+///! }
+///! ```
+
+namespace Zstd::stream;
+
+import std::collections::array::{ Array };
+import std::core::option::{ Option };
+import std::core::slice::{ Slice };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ Read, Write };
+
+import Zstd::ffi;
+import Zstd::error::{ ZstdError };
+import Zstd::compressor::{ Compressor };
+import Zstd::decompressor::{ Decompressor };
+
+/// A writer that compresses everything written to it into one zstd frame,
+/// written on to `W`.
+///
+/// The frame ends when `finish` is called, which reports any failure.
+/// Dropping an encoder that was not finished finishes it, quietly; call
+/// `finish` to know the data arrived. `flush` pushes out everything written
+/// so far as complete blocks, so a reader at the other end can decompress
+/// it, at a small cost in compression.
+public type struct Encoder<W> where W: Write {
+    private writer: mut &W;
+    private compressor: Compressor;
+    private buffer: Array<u8>;
+    private finished: boolean;
+    private failure: Option<ZstdError>;
+
+    /// An encoder at compression `level`, writing to `writer`.
+    public static new(writer: mut &W, level: i32) -> Result<Encoder<W>, IoError>
+    where W: Write {
+        match (Compressor::with_level(level)) {
+            Result::Ok(compressor) => { return Result::Ok(Encoder::with_compressor(writer, compressor)); }
+            Result::Err(error) => { return Result::Err(IoError::new(error.io_kind(), 0)); }
+        }
+    }
+
+    /// An encoder compressing with `compressor`'s settings and dictionary,
+    /// writing to `writer`. A pledged size set on it is recorded in the
+    /// frame's header.
+    public static with_compressor(writer: mut &W, compressor: Compressor) -> Encoder<W>
+    where W: Write {
+        mut buffer: Array<u8> = Array::new();
+        buffer.resize(ffi::ZSTD_CStreamOutSize() as i64, 0);
+        return Encoder::<W> {
+            writer: writer,
+            compressor: compressor,
+            buffer: buffer,
+            finished: false,
+            failure: Option::None
+        };
+    }
+
+    /// End the frame and flush the writer under it. Writing after this
+    /// starts a new frame.
+    public finish(mut &this) -> Result<(), IoError> {
+        mut input: ffi::ZSTD_inBuffer_s = ffi::ZSTD_inBuffer_s { src: null, size: 0, pos: 0 };
+        this.drive(&input, ffi::ZSTD_EndDirective::ZSTD_e_end)?;
+        this.finished = true;
+        return this.writer.flush();
+    }
+
+    /// The zstd failure behind the last `IoError` this encoder returned,
+    /// which says more than its `IoErrorKind`.
+    public last_error(&this) -> Option<ZstdError> {
+        return this.failure.clone();
+    }
+
+    /// The compression context, to read its settings.
+    public compressor(&this) -> &Compressor {
+        return &this.compressor;
+    }
+
+    /// The writer the frame is written to.
+    public get_reference(&this) -> &W {
+        return &*this.writer;
+    }
+
+    /// Compress from `input` with `directive` until the input is consumed
+    /// (`continue`) or nothing is left to flush (`flush`, `end`), writing
+    /// the output on.
+    private drive(mut &this, input: mut &ffi::ZSTD_inBuffer_s, directive: ffi::ZSTD_EndDirective) -> Result<(), IoError> {
+        loop {
+            mut output: ffi::ZSTD_outBuffer_s = ffi::ZSTD_outBuffer_s {
+                dst: this.buffer.as_mutable_pointer() as mut void*,
+                size: this.buffer.length() as u64,
+                pos: 0
+            };
+            mut remaining: u64 = 0;
+            match (this.compressor.compress_stream(&output, input, directive)) {
+                Result::Ok(left) => { remaining = left; }
+                Result::Err(error) => {
+                    const kind: IoErrorKind = error.io_kind();
+                    this.failure = Option::Some(error);
+                    return Result::Err(IoError::new(kind, 0));
+                }
+            }
+            if (output.pos > 0) {
+                this.writer.write(this.buffer.as_slice().subslice(0, output.pos as i64))?;
+            }
+            if (directive == ffi::ZSTD_EndDirective::ZSTD_e_continue) {
+                if (input.pos == input.size) {
+                    return Result::Ok(());
+                }
+            } else {
+                if (remaining == 0) {
+                    return Result::Ok(());
+                }
+            }
+        }
+    }
+}
+
+implement<W> trait Write for struct Encoder<W>
+where W: Write {
+    write_some(mut &this, bytes: &Slice<u8>) -> Result<i64, IoError> {
+        mut input: ffi::ZSTD_inBuffer_s = ffi::ZSTD_inBuffer_s {
+            src: bytes.as_pointer() as const void*,
+            size: bytes.length() as u64,
+            pos: 0
+        };
+        this.finished = false;
+        this.drive(&input, ffi::ZSTD_EndDirective::ZSTD_e_continue)?;
+        return Result::Ok(bytes.length());
+    }
+
+    flush(mut &this) -> Result<(), IoError> {
+        mut input: ffi::ZSTD_inBuffer_s = ffi::ZSTD_inBuffer_s { src: null, size: 0, pos: 0 };
+        this.drive(&input, ffi::ZSTD_EndDirective::ZSTD_e_flush)?;
+        return this.writer.flush();
+    }
+}
+
+implement<W> trait Drop for struct Encoder<W> {
+    drop(mut &this) -> void {
+        if (!this.finished) {
+            match (this.finish()) {
+                Result::Ok(_) => { }
+                Result::Err(_) => { }
+            }
+        }
+    }
+}
+
+/// A reader that decompresses the zstd data read from `R`: one frame or
+/// several one after another, skipping skippable frames.
+///
+/// The end of `R` ends the data. If it ends inside a frame, the read
+/// fails with `IoErrorKind::UnexpectedEof`; damaged data fails with
+/// `IoErrorKind::InvalidData`, and `last_error` says how.
+public type struct Decoder<R> where R: Read {
+    private reader: mut &R;
+    private decompressor: Decompressor;
+    private buffer: Array<u8>;
+    private position: i64;
+    private filled: i64;
+    private exhausted: boolean;
+    private in_frame: boolean;
+    private consumed: u64;
+    private failure: Option<ZstdError>;
+
+    /// A decoder reading compressed data from `reader`.
+    public static new(reader: mut &R) -> Result<Decoder<R>, IoError>
+    where R: Read {
+        match (Decompressor::new()) {
+            Result::Ok(decompressor) => { return Result::Ok(Decoder::with_decompressor(reader, decompressor)); }
+            Result::Err(error) => { return Result::Err(IoError::new(error.io_kind(), 0)); }
+        }
+    }
+
+    /// A decoder decompressing with `decompressor`'s settings and
+    /// dictionary, reading compressed data from `reader`.
+    public static with_decompressor(reader: mut &R, decompressor: Decompressor) -> Decoder<R>
+    where R: Read {
+        mut buffer: Array<u8> = Array::new();
+        buffer.resize(ffi::ZSTD_DStreamInSize() as i64, 0);
+        mut fresh: Decompressor = decompressor;
+        fresh.reset_frame();
+        return Decoder::<R> {
+            reader: reader,
+            decompressor: fresh,
+            buffer: buffer,
+            position: 0,
+            filled: 0,
+            exhausted: false,
+            in_frame: false,
+            consumed: 0,
+            failure: Option::None
+        };
+    }
+
+    /// The zstd failure behind the last `IoError` this decoder returned,
+    /// which says more than its `IoErrorKind`.
+    public last_error(&this) -> Option<ZstdError> {
+        return this.failure.clone();
+    }
+
+    /// The decompression context, to read its settings.
+    public decompressor(&this) -> &Decompressor {
+        return &this.decompressor;
+    }
+
+    /// The reader the compressed data comes from.
+    public get_reference(&this) -> &R {
+        return &*this.reader;
+    }
+}
+
+implement<R> trait Read for struct Decoder<R>
+where R: Read {
+    read(mut &this, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
+        if (buffer.length() == 0) {
+            return Result::Ok(0);
+        }
+        loop {
+            if (this.position == this.filled && !this.exhausted) {
+                const count: i64 = this.reader.read(this.buffer.as_mutable_slice())?;
+                this.position = 0;
+                this.filled = count;
+                this.consumed = this.consumed + (count as u64);
+                if (count == 0) {
+                    this.exhausted = true;
+                }
+            }
+            mut input: ffi::ZSTD_inBuffer_s = ffi::ZSTD_inBuffer_s {
+                src: this.buffer.as_pointer() as const void*,
+                size: this.filled as u64,
+                pos: this.position as u64
+            };
+            mut output: ffi::ZSTD_outBuffer_s = ffi::ZSTD_outBuffer_s {
+                dst: buffer.as_mutable_pointer() as mut void*,
+                size: buffer.length() as u64,
+                pos: 0
+            };
+            if (input.pos < input.size || this.in_frame) {
+                match (this.decompressor.decompress_stream(&output, &input)) {
+                    Result::Ok(remaining) => { this.in_frame = remaining != 0; }
+                    Result::Err(error) => {
+                        const kind: IoErrorKind = error.io_kind();
+                        this.failure = Option::Some(error);
+                        this.in_frame = false;
+                        return Result::Err(IoError::new(kind, 0));
+                    }
+                }
+                this.position = input.pos as i64;
+                if (output.pos > 0) {
+                    return Result::Ok(output.pos as i64);
+                }
+            }
+            if (this.position == this.filled && this.exhausted) {
+                if (this.in_frame) {
+                    this.failure = Option::Some(ZstdError::IncompleteFrame(this.consumed));
+                    return Result::Err(IoError::new(IoErrorKind::UnexpectedEof, 0));
+                }
+                return Result::Ok(0);
+            }
+        }
+    }
+}

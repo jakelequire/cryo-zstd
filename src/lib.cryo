@@ -1,10 +1,103 @@
-///! The `cryo-zstd` library.  A program that depends on it imports
-///! `cryo_zstd`, the namespace this file declares; every other file of
-///! the library declares a namespace below it (`cryo_zstd::<name>`).
+///! `cryo-zstd`: Zstandard compression from Cryo.
+///!
+///! `compress` and `decompress` turn bytes into a zstd frame and back in
+///! one call. A `Compressor` or `Decompressor` is a context kept for many
+///! calls, with settings (level, checksum, worker threads, a size limit)
+///! and dictionaries; an `Encoder` and a `Decoder` stream data of any size
+///! through the standard library's `Write` and `Read`. Every failure is a
+///! `ZstdError`.
+///!
+///! ```cryo
+///! import Zstd::{ ZstdError };
+///! import std::collections::array::{ Array };
+///! import std::collections::str::{ Str };
+///!
+///! function round_trip(text: Str) -> Result<boolean, ZstdError> {
+///!     const compressed: Array<u8> = Zstd::compress(text.as_bytes(), Zstd::DEFAULT_LEVEL)?;
+///!     const restored: Array<u8> = Zstd::decompress(compressed.as_slice())?;
+///!     return Result::Ok(restored.as_slice() == text.as_bytes());
+///! }
+///! ```
+///!
+///! The raw C interface is `Zstd::ffi`, for what this library does not
+///! cover.
 
-namespace cryo_zstd;
+namespace Zstd;
 
-/// The sum of `a` and `b`.
-public function add(a: int, b: int) -> int {
-    return a + b;
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::core::slice::{ Slice };
+
+import Zstd::ffi;
+
+module ffi;
+module {
+    compressor;
+    decompressor;
+    dictionary;
+    error;
+    frame;
+    stream;
+}
+
+export Zstd::compressor::{ Compressor, Strategy };
+export Zstd::decompressor::{ Decompressor };
+export Zstd::dictionary::{ CompressionDictionary, DecompressionDictionary, dictionary_id, train_dictionary };
+export Zstd::error::{ ErrorCode, ZstdError };
+export Zstd::frame::{ FrameHeader, decompressed_size, frame_compressed_size, frame_content_size, frame_dictionary_id,
+                      is_frame, is_skippable_frame };
+export Zstd::stream::{ Decoder, Encoder };
+
+/// The compression level zstd uses when none is chosen: 3, a balance of
+/// speed and size.
+public const DEFAULT_LEVEL: i32 = 3;
+
+/// Compress `data` into one zstd frame at compression `level`: 1 (fastest)
+/// to `max_level()` (smallest output), or negative for faster still. The
+/// frame records the content size.
+public function compress(data: &Slice<u8>, level: i32) -> Result<Array<u8>, ZstdError> {
+    mut compressor: Compressor = Compressor::with_level(level)?;
+    return compressor.compress(data);
+}
+
+/// Decompress `data`: one zstd frame, or several one after another (their
+/// contents joined). For data from outside the program, prefer
+/// `decompress_with_limit`.
+public function decompress(data: &Slice<u8>) -> Result<Array<u8>, ZstdError> {
+    mut decompressor: Decompressor = Decompressor::new()?;
+    return decompressor.decompress(data);
+}
+
+/// Decompress `data` as `decompress` does, failing with
+/// `ZstdError::SizeLimitExceeded` rather than produce more than `limit`
+/// bytes.
+public function decompress_with_limit(data: &Slice<u8>, limit: u64) -> Result<Array<u8>, ZstdError> {
+    mut decompressor: Decompressor = Decompressor::new()?;
+    return decompressor.decompress_with_limit(data, limit);
+}
+
+/// The most bytes compressing `size` bytes into one frame can produce:
+/// an output this large always fits.
+public function compress_bound(size: i64) -> i64 {
+    return ffi::ZSTD_compressBound(size as u64) as i64;
+}
+
+/// The fastest level, a negative one.
+public function min_level() -> i32 {
+    return ffi::ZSTD_minCLevel();
+}
+
+/// The strongest level, giving the smallest output.
+public function max_level() -> i32 {
+    return ffi::ZSTD_maxCLevel();
+}
+
+/// The version of the zstd library linked in, as text: `"1.6.0"`.
+public function zstd_version() -> Str {
+    return Str::new(ffi::ZSTD_versionString() as string);
+}
+
+/// The version of the zstd library linked in, as a number: 10600 for 1.6.0.
+public function zstd_version_number() -> u32 {
+    return ffi::ZSTD_versionNumber();
 }

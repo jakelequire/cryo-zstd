@@ -1,0 +1,136 @@
+![config(testing)]
+namespace dictionary_tests;
+
+import Zstd;
+import Zstd::{ CompressionDictionary, Compressor, DecompressionDictionary, Decompressor, ErrorCode, ZstdError };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::test::assert::{ expect_equal, expect_true };
+import std::test::error::{ TestError };
+
+/// One small JSON-like record, like the ones a dictionary is trained for.
+function record(index: i64) -> Array<u8> {
+    const kinds: [Str; 4] = ["customer", "supplier", "employee", "partner"];
+    const cities: [Str; 5] = ["Lisbon", "Osaka", "Denver", "Nairobi", "Quebec"];
+    const text: String = f"{{\"id\": {index * 7919 % 100003}, \"kind\": \"{kinds[index % 4]}\", \"city\": \"{cities[index % 5]}\", \"active\": {index % 3 == 0}, \"balance\": {index * 37 % 10000}.{index % 100}, \"tags\": [\"t{index % 11}\", \"t{index % 7}\"]}}";
+    mut bytes: Array<u8> = Array::new();
+    bytes.append(text.as_str().as_bytes());
+    return bytes;
+}
+
+function samples() -> Array<Array<u8>> {
+    mut all: Array<Array<u8>> = Array::new();
+    for (index in 0..2000) {
+        all.push(record(index as i64));
+    }
+    return all;
+}
+
+![test]
+function trains_a_dictionary_with_an_id() -> Result<(), TestError> {
+    const dictionary: Array<u8> = Zstd::train_dictionary(&samples(), 4096).unwrap();
+    expect_true(dictionary.length() > 0 && dictionary.length() <= 4096, "within the size asked for")?;
+    return expect_true(Zstd::dictionary_id(dictionary.as_slice()) != 0, "a trained dictionary has an ID");
+}
+
+![test]
+function a_dictionary_shrinks_small_records() -> Result<(), TestError> {
+    const trained: Array<u8> = Zstd::train_dictionary(&samples(), 4096).unwrap();
+    const message: Array<u8> = record(5001);
+    const plain: Array<u8> = Zstd::compress(message.as_slice(), 3).unwrap();
+
+    const for_compression: CompressionDictionary = CompressionDictionary::new(trained.as_slice(), 3).unwrap();
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.use_dictionary(&for_compression).unwrap();
+    const compressed: Array<u8> = compressor.compress(message.as_slice()).unwrap();
+    expect_true(compressed.length() < plain.length(), "smaller with the dictionary")?;
+    expect_equal(Zstd::frame_dictionary_id(compressed.as_slice()), Option::Some(for_compression.id()))?;
+
+    const for_decompression: DecompressionDictionary = DecompressionDictionary::new(trained.as_slice()).unwrap();
+    expect_equal(for_decompression.id(), for_compression.id())?;
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    decompressor.use_dictionary(&for_decompression).unwrap();
+    const restored: Array<u8> = decompressor.decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == message.as_slice(), "round trip");
+}
+
+![test]
+function without_the_dictionary_decompression_fails() -> Result<(), TestError> {
+    const trained: Array<u8> = Zstd::train_dictionary(&samples(), 4096).unwrap();
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.load_dictionary(trained.as_slice()).unwrap();
+    const compressed: Array<u8> = compressor.compress(record(7).as_slice()).unwrap();
+    const error: ZstdError = Zstd::decompress(compressed.as_slice()).unwrap_err();
+    expect_equal(error.code(), Option::Some(ErrorCode::DictionaryWrong))?;
+    return expect_true(error.is_corrupt_input(), "the input needs another dictionary");
+}
+
+![test]
+function dictionaries_load_from_bytes() -> Result<(), TestError> {
+    const trained: Array<u8> = Zstd::train_dictionary(&samples(), 4096).unwrap();
+    mut compressor: Compressor = Compressor::with_level(7).unwrap();
+    compressor.load_dictionary(trained.as_slice()).unwrap();
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    decompressor.load_dictionary(trained.as_slice()).unwrap();
+    for (index in 0..20) {
+        const message: Array<u8> = record((index * 13) as i64);
+        const compressed: Array<u8> = compressor.compress(message.as_slice()).unwrap();
+        const restored: Array<u8> = decompressor.decompress(compressed.as_slice()).unwrap();
+        expect_true(restored.as_slice() == message.as_slice(), "every frame uses it")?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function raw_content_works_as_a_dictionary() -> Result<(), TestError> {
+    const content: Str = "{\"id\": , \"kind\": \"customer\", \"city\": \"Lisbon\", \"active\": true, \"balance\": ";
+    expect_equal(Zstd::dictionary_id(content.as_bytes()), 0 as u32)?;
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.load_dictionary(content.as_bytes()).unwrap();
+    const compressed: Array<u8> = compressor.compress(record(0).as_slice()).unwrap();
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    decompressor.load_dictionary(content.as_bytes()).unwrap();
+    const restored: Array<u8> = decompressor.decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == record(0).as_slice(), "round trip");
+}
+
+![test]
+function a_prepared_dictionary_outlives_its_first_holder() -> Result<(), TestError> {
+    const trained: Array<u8> = Zstd::train_dictionary(&samples(), 4096).unwrap();
+    mut first: Compressor = Compressor::new().unwrap();
+    mut second: Compressor = Compressor::new().unwrap();
+    {
+        const dictionary: CompressionDictionary = CompressionDictionary::new(trained.as_slice(), 3).unwrap();
+        first.use_dictionary(&dictionary).unwrap();
+        second.use_dictionary(&dictionary).unwrap();
+    }
+    // The dictionary went out of scope; both compressors keep their share.
+    const one: Array<u8> = first.compress(record(1).as_slice()).unwrap();
+    const two: Array<u8> = second.compress(record(1).as_slice()).unwrap();
+    expect_true(one.as_slice() == two.as_slice(), "the same dictionary, the same frame")?;
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    decompressor.load_dictionary(trained.as_slice()).unwrap();
+    const restored: Array<u8> = decompressor.decompress(one.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == record(1).as_slice(), "round trip");
+}
+
+![test]
+function clearing_the_dictionary_compresses_without_it() -> Result<(), TestError> {
+    const trained: Array<u8> = Zstd::train_dictionary(&samples(), 4096).unwrap();
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.load_dictionary(trained.as_slice()).unwrap();
+    compressor.clear_dictionary().unwrap();
+    const compressed: Array<u8> = compressor.compress(record(3).as_slice()).unwrap();
+    expect_equal(Zstd::frame_dictionary_id(compressed.as_slice()), Option::None)?;
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == record(3).as_slice(), "no dictionary needed");
+}
+
+![test]
+function too_few_samples_cannot_train() -> Result<(), TestError> {
+    mut few: Array<Array<u8>> = Array::new();
+    few.push(record(1));
+    const error: ZstdError = Zstd::train_dictionary(&few, 4096).unwrap_err();
+    return expect_equal(error.code(), Option::Some(ErrorCode::SourceSizeWrong));
+}

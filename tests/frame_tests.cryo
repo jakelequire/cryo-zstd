@@ -1,0 +1,103 @@
+![config(testing)]
+namespace frame_tests;
+
+import Zstd;
+import Zstd::{ Compressor, FrameHeader, ZstdError };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// A skippable frame holding `payload`: its magic number (with 7 in the
+/// low four bits), the payload's length, then the payload, little-endian.
+function skippable_frame(payload: Str) -> Array<u8> {
+    mut frame: Array<u8> = Array::new();
+    const magic: [u8; 4] = [0x57, 0x2A, 0x4D, 0x18];
+    for (byte in magic) {
+        frame.push(byte);
+    }
+    const length: i64 = payload.length();
+    frame.push((length & 255) as u8);
+    frame.push(((length >> 8) & 255) as u8);
+    frame.push(((length >> 16) & 255) as u8);
+    frame.push(((length >> 24) & 255) as u8);
+    frame.append(payload.as_bytes());
+    return frame;
+}
+
+![test]
+function reads_the_content_size() -> Result<(), TestError> {
+    const text: Str = "twenty-three bytes long";
+    const compressed: Array<u8> = Zstd::compress(text.as_bytes(), 3).unwrap();
+    return expect_equal(Zstd::frame_content_size(compressed.as_slice()).unwrap(), Option::Some(23 as u64));
+}
+
+![test]
+function reads_the_whole_header() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_checksum(true).unwrap();
+    const text: Str = "a header to read";
+    const compressed: Array<u8> = compressor.compress(text.as_bytes()).unwrap();
+    const header: FrameHeader = FrameHeader::parse(compressed.as_slice()).unwrap();
+    expect_equal(header.content_size, Option::Some(16 as u64))?;
+    expect_true(header.has_checksum, "checksum")?;
+    expect_false(header.is_skippable, "a data frame")?;
+    expect_equal(header.dictionary_id, Option::None)?;
+    expect_true(header.window_size >= 16, "a window covering the content")?;
+    return expect_true(header.header_size >= 2 && header.header_size <= 18, "a header length zstd allows");
+}
+
+![test]
+function data_that_is_not_a_frame_is_named_so() -> Result<(), TestError> {
+    const text: Str = "plain text";
+    expect_false(Zstd::is_frame(text.as_bytes()), "not a frame")?;
+    expect_equal(Zstd::frame_content_size(text.as_bytes()).unwrap_err(), ZstdError::NotAFrame)?;
+    return expect_equal(Zstd::frame_compressed_size(text.as_bytes()).unwrap_err(), ZstdError::NotAFrame);
+}
+
+![test]
+function too_few_bytes_are_an_incomplete_frame() -> Result<(), TestError> {
+    const compressed: Array<u8> = Zstd::compress(Str::new("x").as_bytes(), 3).unwrap();
+    expect_equal(FrameHeader::parse(compressed.as_slice().subslice(0, 2)).unwrap_err(), ZstdError::IncompleteFrame(2))?;
+    return expect_equal(FrameHeader::parse(compressed.as_slice().subslice(0, 5)).unwrap_err(), ZstdError::IncompleteFrame(5));
+}
+
+![test]
+function finds_where_a_frame_ends() -> Result<(), TestError> {
+    const first: Array<u8> = Zstd::compress(Str::new("the first frame").as_bytes(), 3).unwrap();
+    mut joined: Array<u8> = Zstd::compress(Str::new("the first frame").as_bytes(), 3).unwrap();
+    joined.append(Zstd::compress(Str::new("and the second, which is longer").as_bytes(), 3).unwrap().as_slice());
+    return expect_equal(Zstd::frame_compressed_size(joined.as_slice()).unwrap(), first.length() as u64);
+}
+
+![test]
+function adds_up_the_sizes_of_every_frame() -> Result<(), TestError> {
+    mut joined: Array<u8> = Zstd::compress(Str::new("12345").as_bytes(), 3).unwrap();
+    joined.append(skippable_frame("ignored").as_slice());
+    joined.append(Zstd::compress(Str::new("1234567890").as_bytes(), 3).unwrap().as_slice());
+    return expect_equal(Zstd::decompressed_size(joined.as_slice()).unwrap(), Option::Some(15 as u64));
+}
+
+![test]
+function an_unrecorded_size_makes_the_total_unknown() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_content_size(false).unwrap();
+    mut joined: Array<u8> = Zstd::compress(Str::new("12345").as_bytes(), 3).unwrap();
+    joined.append(compressor.compress(Str::new("67890").as_bytes()).unwrap().as_slice());
+    return expect_equal(Zstd::decompressed_size(joined.as_slice()).unwrap(), Option::None);
+}
+
+![test]
+function skippable_frames_are_recognised_and_skipped() -> Result<(), TestError> {
+    const skipped: Array<u8> = skippable_frame("metadata zstd passes over");
+    expect_true(Zstd::is_frame(skipped.as_slice()), "a frame")?;
+    expect_true(Zstd::is_skippable_frame(skipped.as_slice()), "a skippable one")?;
+    expect_true(FrameHeader::parse(skipped.as_slice()).unwrap().is_skippable, "the header says so")?;
+    expect_equal(Zstd::frame_content_size(skipped.as_slice()).unwrap(), Option::Some(0 as u64))?;
+    expect_equal(Zstd::frame_compressed_size(skipped.as_slice()).unwrap(), skipped.length() as u64)?;
+
+    mut joined: Array<u8> = skippable_frame("metadata zstd passes over");
+    joined.append(Zstd::compress(Str::new("content").as_bytes(), 3).unwrap().as_slice());
+    const restored: Array<u8> = Zstd::decompress(joined.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == Str::new("content").as_bytes(), "only the data frame's content");
+}

@@ -1,0 +1,56 @@
+![config(testing)]
+namespace error_tests;
+
+import Zstd;
+import Zstd::{ ErrorCode, ZstdError };
+import Zstd::ffi;
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::io::error::{ IoErrorKind };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+![test]
+function failures_carry_zstds_message_and_kind() -> Result<(), TestError> {
+    const error: ZstdError = Zstd::decompress(Str::new("not zstd").as_bytes()).unwrap_err();
+    const text: String = f"{error}";
+    return expect_true(text.as_str() == "Unknown frame descriptor (unknown frame format)", "message, then kind");
+}
+
+![test]
+function the_librarys_own_errors_print_plainly() -> Result<(), TestError> {
+    const limit: String = f"{ZstdError::SizeLimitExceeded(10)}";
+    expect_true(limit.as_str() == "the decompressed data is larger than the limit of 10 bytes", "size limit")?;
+    const incomplete: String = f"{ZstdError::IncompleteFrame(3)}";
+    expect_true(incomplete.as_str() == "the data ends inside a frame, after 3 bytes", "incomplete")?;
+    const not_a_frame: String = f"{ZstdError::NotAFrame}";
+    return expect_true(not_a_frame.as_str() == "the data is not a zstd frame", "not a frame");
+}
+
+![test]
+function every_named_code_maps_back() -> Result<(), TestError> {
+    expect_equal(ErrorCode::from_code(ffi::ZSTD_ErrorCode::ZSTD_error_checksum_wrong), ErrorCode::ChecksumMismatch)?;
+    expect_equal(ErrorCode::from_code(ffi::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall), ErrorCode::DestinationTooSmall)?;
+    return expect_equal(ErrorCode::from_code(ffi::ZSTD_ErrorCode::ZSTD_error_seekableIO), ErrorCode::Unknown);
+}
+
+![test]
+function only_errors_are_checked_as_errors() -> Result<(), TestError> {
+    expect_equal(ZstdError::check(42).unwrap(), 42 as u64)?;
+    return expect_true(ZstdError::check(18446744073709551615).is_err(), "-1 as a size is zstd's generic error");
+}
+
+![test]
+function streams_report_the_right_io_kind() -> Result<(), TestError> {
+    expect_true(ZstdError::NotAFrame.io_kind() == IoErrorKind::InvalidData, "damage")?;
+    expect_true(ZstdError::OutOfMemory(10).io_kind() == IoErrorKind::OutOfMemory, "memory")?;
+    expect_true(ZstdError::SizeLimitExceeded(10).io_kind() == IoErrorKind::Other, "limit")?;
+    const memory: ZstdError = ZstdError::Failure(ErrorCode::MemoryAllocation, String::from_str("Allocation error : not enough memory"));
+    return expect_true(memory.io_kind() == IoErrorKind::OutOfMemory, "zstd's own allocation failure");
+}
+
+![test]
+function the_librarys_own_errors_have_no_code() -> Result<(), TestError> {
+    expect_equal(ZstdError::CreationFailed.code(), Option::None)?;
+    return expect_false(ZstdError::CreationFailed.is_corrupt_input(), "not the input's fault");
+}

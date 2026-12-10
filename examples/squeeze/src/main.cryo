@@ -1,0 +1,100 @@
+namespace Squeeze;
+
+// Compress or decompress a file of any size, a buffer at a time:
+//
+//   squeeze compress <input> <output.zst> [level]
+//   squeeze decompress <input.zst> <output>
+
+import Zstd::{ Decoder, Encoder };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::core::slice::{ Slice };
+import std::env;
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::io::error::{ IoError };
+import std::io::traits::{ Read, Write };
+
+/// Copy everything `source` reads into `destination`, returning the number
+/// of bytes copied.
+function copy<R, W>(source: mut &R, destination: mut &W) -> Result<u64, IoError>
+where R: Read, W: Write {
+    mut chunk: [u8; 65536] = [0; 65536];
+    const buffer: mut &Slice<u8> = &chunk;
+    mut total: u64 = 0;
+    loop {
+        const count: i64 = source.read(buffer)?;
+        if (count == 0) {
+            return Result::Ok(total);
+        }
+        destination.write(buffer.subslice(0, count))?;
+        total = total + (count as u64);
+    }
+}
+
+function compress(input: Path, output: Path, level: i32) -> Result<(), IoError> {
+    mut source: File = File::open(input)?;
+    mut destination: File = File::create(output)?;
+    mut encoder: Encoder<File> = Encoder::new(&destination, level)?;
+    const read: u64 = copy(&source, &encoder)?;
+    encoder.finish()?;
+    fmt::println(f"compressed {read} bytes at level {level}");
+    return Result::Ok(());
+}
+
+function decompress(input: Path, output: Path) -> Result<(), IoError> {
+    mut source: File = File::open(input)?;
+    mut destination: File = File::create(output)?;
+    mut decoder: Decoder<File> = Decoder::new(&source)?;
+    match (copy(&decoder, &destination)) {
+        Result::Ok(written) => { fmt::println(f"decompressed {written} bytes"); }
+        Result::Err(error) => {
+            match (decoder.last_error()) {
+                Option::Some(reason) => { fmt::eprintln(f"zstd: {reason}"); }
+                Option::None => { }
+            }
+            return Result::Err(error);
+        }
+    }
+    return destination.flush();
+}
+
+function main() -> i32 {
+    const arguments: Array<String> = env::args();
+    if (arguments.length() < 4) {
+        fmt::eprintln("usage: squeeze compress <input> <output.zst> [level]");
+        fmt::eprintln("       squeeze decompress <input.zst> <output>");
+        return 2;
+    }
+    const command: Str = arguments.get_reference(1).unwrap().as_str();
+    const input: Path = Path::from(arguments.get_reference(2).unwrap().as_str());
+    const output: Path = Path::from(arguments.get_reference(3).unwrap().as_str());
+    mut result: Result<(), IoError> = Result::Ok(());
+    if (command == "compress") {
+        mut level: i32 = Zstd::DEFAULT_LEVEL;
+        if (arguments.length() > 4) {
+            match (arguments.get_reference(4).unwrap().as_str().parse::<i32>()) {
+                Result::Ok(chosen) => { level = chosen; }
+                Result::Err(_) => {
+                    fmt::eprintln("the level must be a whole number");
+                    return 2;
+                }
+            }
+        }
+        result = compress(input, output, level);
+    } else if (command == "decompress") {
+        result = decompress(input, output);
+    } else {
+        fmt::eprintln(f"unknown command `{command}`: use compress or decompress");
+        return 2;
+    }
+    match (result) {
+        Result::Ok(_) => { return 0; }
+        Result::Err(error) => {
+            fmt::eprintln(f"error: {error}");
+            return 1;
+        }
+    }
+}

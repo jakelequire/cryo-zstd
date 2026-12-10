@@ -1,0 +1,167 @@
+![config(testing)]
+namespace context_tests;
+
+import Zstd;
+import Zstd::{ Compressor, Decompressor, ErrorCode, FrameHeader, Strategy, ZstdError };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::test::assert::{ expect_equal, expect_false, expect_true };
+import std::test::error::{ TestError };
+
+/// `length` bytes of text-like data: compressible, but not one byte repeated.
+function sample(length: i64) -> Array<u8> {
+    const words: Str = "a compressor kept and reused costs less than one made for every message ";
+    mut data: Array<u8> = Array::with_capacity(length);
+    mut index: i64 = 0;
+    while (index < length) {
+        data.push(words.as_bytes()[(index * 5 + index / 89) % words.length()]);
+        index++;
+    }
+    return data;
+}
+
+![test]
+function one_compressor_makes_many_frames() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::with_level(5).unwrap();
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    for (length in [10 as i64, 1000, 0, 70000, 3]) {
+        const data: Array<u8> = sample(length);
+        const compressed: Array<u8> = compressor.compress(data.as_slice()).unwrap();
+        const restored: Array<u8> = decompressor.decompress(compressed.as_slice()).unwrap();
+        expect_true(restored.as_slice() == data.as_slice(), "each frame stands alone")?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function a_context_is_usable_after_a_failure() -> Result<(), TestError> {
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    const data: Array<u8> = sample(20000);
+    const compressed: Array<u8> = Zstd::compress(data.as_slice(), 3).unwrap();
+    const cut: i64 = compressed.length() / 2;
+    expect_true(decompressor.decompress(compressed.as_slice().subslice(0, cut)).is_err(), "half a frame fails")?;
+    const restored: Array<u8> = decompressor.decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "the next frame decompresses");
+}
+
+![test]
+function a_checksum_is_written_and_verified() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_checksum(true).unwrap();
+    const data: Array<u8> = sample(5000);
+    mut compressed: Array<u8> = compressor.compress(data.as_slice()).unwrap();
+    expect_true(FrameHeader::parse(compressed.as_slice()).unwrap().has_checksum, "the header says so")?;
+
+    // Damage the checksum itself, the frame's last four bytes.
+    const last: i64 = compressed.length() - 1;
+    compressed.set(last, compressed.get(last).unwrap() ^ 255);
+    const error: ZstdError = Zstd::decompress(compressed.as_slice()).unwrap_err();
+    expect_equal(error.code(), Option::Some(ErrorCode::ChecksumMismatch))?;
+    return expect_true(error.is_corrupt_input(), "the input is at fault");
+}
+
+![test]
+function the_content_size_can_be_left_out() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_content_size(false).unwrap();
+    const data: Array<u8> = sample(5000);
+    const compressed: Array<u8> = compressor.compress(data.as_slice()).unwrap();
+    expect_equal(Zstd::frame_content_size(compressed.as_slice()).unwrap(), Option::None)?;
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "still decompresses, growing as it goes");
+}
+
+![test]
+function worker_threads_compress_the_same_data() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::with_level(3).unwrap();
+    compressor.set_workers(4).unwrap();
+    const data: Array<u8> = sample(6 * 1024 * 1024);
+    const compressed: Array<u8> = compressor.compress(data.as_slice()).unwrap();
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip");
+}
+
+![test]
+function every_strategy_round_trips() -> Result<(), TestError> {
+    const data: Array<u8> = sample(40000);
+    const strategies: [Strategy; 9] = [Strategy::Fast, Strategy::DoubleFast, Strategy::Greedy, Strategy::Lazy,
+                                       Strategy::Lazy2, Strategy::BinaryTreeLazy2, Strategy::BinaryTreeOptimal,
+                                       Strategy::BinaryTreeUltra, Strategy::BinaryTreeUltra2];
+    for (strategy in strategies) {
+        mut compressor: Compressor = Compressor::new().unwrap();
+        compressor.set_strategy(strategy).unwrap();
+        const compressed: Array<u8> = compressor.compress(data.as_slice()).unwrap();
+        const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+        expect_true(restored.as_slice() == data.as_slice(), "round trip")?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function long_distance_matching_round_trips() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_long_distance_matching(true).unwrap();
+    const data: Array<u8> = sample(500000);
+    const compressed: Array<u8> = compressor.compress(data.as_slice()).unwrap();
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip");
+}
+
+![test]
+function a_parameter_out_of_range_is_refused() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    const error: ZstdError = compressor.set_window_log(5).unwrap_err();
+    return expect_equal(error.code(), Option::Some(ErrorCode::ParameterOutOfBound));
+}
+
+![test]
+function reset_returns_to_the_defaults() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    compressor.set_checksum(true).unwrap();
+    compressor.reset();
+    const data: Array<u8> = sample(100);
+    const compressed: Array<u8> = compressor.compress(data.as_slice()).unwrap();
+    return expect_false(FrameHeader::parse(compressed.as_slice()).unwrap().has_checksum, "no checksum after reset");
+}
+
+![test]
+function compresses_into_a_buffer() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    const data: Array<u8> = sample(10000);
+    mut output: Array<u8> = Array::new();
+    output.resize(Zstd::compress_bound(data.length()), 0);
+    const written: i64 = compressor.compress_into(data.as_slice(), output.as_mutable_slice()).unwrap();
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    mut restored: Array<u8> = Array::new();
+    restored.resize(data.length(), 0);
+    const read: i64 = decompressor.decompress_into(output.as_slice().subslice(0, written), restored.as_mutable_slice()).unwrap();
+    expect_equal(read, data.length())?;
+    return expect_true(restored.as_slice() == data.as_slice(), "round trip through buffers");
+}
+
+![test]
+function a_buffer_too_small_is_refused() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::new().unwrap();
+    const data: Array<u8> = sample(10000);
+    mut output: Array<u8> = Array::new();
+    output.resize(8, 0);
+    const error: ZstdError = compressor.compress_into(data.as_slice(), output.as_mutable_slice()).unwrap_err();
+    expect_equal(error.code(), Option::Some(ErrorCode::DestinationTooSmall))?;
+
+    const compressed: Array<u8> = compressor.compress(data.as_slice()).unwrap();
+    mut decompressor: Decompressor = Decompressor::new().unwrap();
+    mut small: Array<u8> = Array::new();
+    small.resize(100, 0);
+    const refused: ZstdError = decompressor.decompress_into(compressed.as_slice(), small.as_mutable_slice()).unwrap_err();
+    return expect_equal(refused.code(), Option::Some(ErrorCode::DestinationTooSmall));
+}
+
+![test]
+function contexts_report_their_memory() -> Result<(), TestError> {
+    mut compressor: Compressor = Compressor::with_level(19).unwrap();
+    const data: Array<u8> = sample(1000);
+    compressor.compress(data.as_slice()).unwrap();
+    expect_true(compressor.memory_size() > 0, "a compressor holds memory")?;
+    const decompressor: Decompressor = Decompressor::new().unwrap();
+    return expect_true(decompressor.memory_size() > 0, "a decompressor holds memory");
+}

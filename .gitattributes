@@ -1,0 +1,3 @@
+*.a binary
+*.zst binary
+*.sh text eol=lf

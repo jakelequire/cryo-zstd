@@ -9,4 +9,11 @@ version = "0.1.0"
 
 [compiler]
 
+[link.windows]
+static = ["native/windows/libzstd.a"]
+
+[link.unix]
+static = ["native/linux/libzstd.a"]
+system = ["pthread"]
+
 [dependencies]

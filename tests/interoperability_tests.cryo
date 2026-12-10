@@ -1,0 +1,68 @@
+![config(testing)]
+namespace interoperability_tests;
+
+// Frames written by zstd's own tools, from the test data of the zstd 1.6.0
+// release (`tests/golden-decompression` and `tests/golden-decompression-errors`):
+// edge cases of the format that a decoder must accept, and damaged frames
+// it must refuse.
+
+import Zstd;
+import Zstd::{ Decoder, ZstdError };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::io::cursor::{ Cursor };
+import std::io::traits::{ Read };
+import std::test::assert::{ expect_equal, expect_true };
+import std::test::error::{ TestError };
+
+function golden(name: Str) -> Array<u8> {
+    return File::read_bytes(Path::from(name)).unwrap();
+}
+
+![test]
+function decodes_a_compressed_block_of_the_largest_size() -> Result<(), TestError> {
+    // One compressed block of 128 KiB, the most a block may hold, and a
+    // header that records no content size.
+    const compressed: Array<u8> = golden("tests/data/golden/block-128k.zst");
+    expect_equal(Zstd::frame_content_size(compressed.as_slice()).unwrap(), Option::None)?;
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    expect_true(restored.length() > 100000, "most of a full block")?;
+
+    mut source: Cursor = Cursor::new(golden("tests/data/golden/block-128k.zst"));
+    mut decoder: Decoder<Cursor> = Decoder::new(&source)?;
+    mut streamed: Array<u8> = Array::new();
+    decoder.read_to_end(&streamed)?;
+    return expect_true(streamed.as_slice() == restored.as_slice(), "streaming decodes the same bytes");
+}
+
+![test]
+function decodes_an_empty_block() -> Result<(), TestError> {
+    const restored: Array<u8> = Zstd::decompress(golden("tests/data/golden/empty-block.zst").as_slice()).unwrap();
+    return expect_equal(restored.length(), 0 as i64);
+}
+
+![test]
+function decodes_a_frame_starting_with_a_repeated_byte_block() -> Result<(), TestError> {
+    const compressed: Array<u8> = golden("tests/data/golden/rle-first-block.zst");
+    const restored: Array<u8> = Zstd::decompress(compressed.as_slice()).unwrap();
+    return expect_true(restored.length() > compressed.length(), "a block of one repeated byte expands");
+}
+
+![test]
+function decodes_a_two_byte_zero_sequence_count() -> Result<(), TestError> {
+    return expect_true(Zstd::decompress(golden("tests/data/golden/zeroSeq_2B.zst").as_slice()).is_ok(), "accepted");
+}
+
+![test]
+function refuses_each_damaged_frame() -> Result<(), TestError> {
+    const names: [Str; 3] = ["tests/data/golden-errors/off0.bin.zst",
+                             "tests/data/golden-errors/truncated_huff_state.zst",
+                             "tests/data/golden-errors/zeroSeq_extraneous.zst"];
+    for (name in names) {
+        const error: ZstdError = Zstd::decompress(golden(name).as_slice()).unwrap_err();
+        expect_true(error.is_corrupt_input(), "refused as damaged input")?;
+    }
+    return Result::Ok(());
+}

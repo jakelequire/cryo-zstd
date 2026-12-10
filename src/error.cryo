@@ -1,0 +1,277 @@
+///! What can go wrong: `ZstdError`, the error every fallible call of this
+///! library returns, and `ErrorCode`, the kind of failure zstd itself
+///! reported.
+///!
+///! ```cryo
+///! import Zstd::{ ErrorCode, ZstdError };
+///! import std::collections::array::{ Array };
+///! import std::core::slice::{ Slice };
+///!
+///! // The data, or `None` when it is damaged.
+///! function restore(compressed: &Slice<u8>) -> Result<Option<Array<u8>>, ZstdError> {
+///!     match (Zstd::decompress(compressed)) {
+///!         Result::Ok(data) => { return Result::Ok(Option::Some(data)); }
+///!         Result::Err(error) => {
+///!             if (error.is_corrupt_input()) {
+///!                 return Result::Ok(Option::None);
+///!             }
+///!             return Result::Err(error);
+///!         }
+///!     }
+///! }
+///! ```
+
+namespace Zstd::error;
+
+import std::collections::string::{ String };
+import std::collections::str::{ Str };
+import std::fmt::display::{ Debug, Display, Formatter };
+import std::core::hash::{ Hash };
+import std::fmt::error::{ FormatError };
+import std::core::error::{ Error };
+import std::io::error::{ IoError, IoErrorKind };
+
+import Zstd::ffi;
+
+/// The kind of failure zstd reported, named from its error code.
+public type enum ErrorCode with [Eq, Clone, Hash, Debug] {
+    /// A failure zstd does not describe further.
+    Generic;
+    /// The data does not begin with a zstd frame (or a skippable frame).
+    UnknownFrameFormat;
+    /// The frame was written by a format version this build does not read.
+    VersionUnsupported;
+    /// The frame asks for a feature this build does not support.
+    FrameParameterUnsupported;
+    /// The frame needs a larger window than the decompressor allows; raise
+    /// it with `Decompressor.set_window_log_max`.
+    WindowTooLarge;
+    /// The compressed data is damaged.
+    Corrupted;
+    /// The frame's checksum does not match its content.
+    ChecksumMismatch;
+    /// A block's literals header is malformed.
+    LiteralsHeaderWrong;
+    /// The dictionary is damaged.
+    DictionaryCorrupted;
+    /// The frame was compressed with a different dictionary than the one given.
+    DictionaryWrong;
+    /// A dictionary could not be created or trained.
+    DictionaryCreationFailed;
+    /// A parameter is not supported by this build.
+    ParameterUnsupported;
+    /// Parameters were set that cannot be used together.
+    ParameterCombinationUnsupported;
+    /// A parameter's value is outside the range it allows.
+    ParameterOutOfBound;
+    /// An entropy table needs more memory than allowed.
+    TableLogTooLarge;
+    /// An entropy table has too many symbols.
+    MaxSymbolValueTooLarge;
+    /// An entropy table has too few symbols.
+    MaxSymbolValueTooSmall;
+    /// A block could not be written uncompressed.
+    CannotProduceUncompressedBlock;
+    /// A buffer moved or changed between calls that required it not to.
+    StabilityConditionNotRespected;
+    /// A call was made at the wrong stage of a stream.
+    StageWrong;
+    /// A stream was used before it was set up.
+    InitMissing;
+    /// zstd could not allocate memory.
+    MemoryAllocation;
+    /// A fixed workspace is too small.
+    WorkspaceTooSmall;
+    /// The output buffer is too small for the result.
+    DestinationTooSmall;
+    /// The input's size differs from the size that was promised.
+    SourceSizeWrong;
+    /// The output buffer is null.
+    DestinationBufferNull;
+    /// A stream made no progress because the output is full.
+    NoForwardProgressDestinationFull;
+    /// A stream made no progress because the input is empty.
+    NoForwardProgressInputEmpty;
+    /// A code this library does not name.
+    Unknown;
+}
+
+implement enum ErrorCode {
+    /// The kind of failure a zstd function's result reports. Only call this
+    /// with a result `ffi::ZSTD_isError` accepted.
+    public static from_result(result: u64) -> ErrorCode {
+        return ErrorCode::from_code(ffi::ZSTD_getErrorCode(result));
+    }
+
+    /// The kind of failure for zstd's numbered error code.
+    public static from_code(code: ffi::ZSTD_ErrorCode) -> ErrorCode {
+        return match (code) {
+            ffi::ZSTD_ErrorCode::ZSTD_error_GENERIC => { ErrorCode::Generic }
+            ffi::ZSTD_ErrorCode::ZSTD_error_prefix_unknown => { ErrorCode::UnknownFrameFormat }
+            ffi::ZSTD_ErrorCode::ZSTD_error_version_unsupported => { ErrorCode::VersionUnsupported }
+            ffi::ZSTD_ErrorCode::ZSTD_error_frameParameter_unsupported => { ErrorCode::FrameParameterUnsupported }
+            ffi::ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge => { ErrorCode::WindowTooLarge }
+            ffi::ZSTD_ErrorCode::ZSTD_error_corruption_detected => { ErrorCode::Corrupted }
+            ffi::ZSTD_ErrorCode::ZSTD_error_checksum_wrong => { ErrorCode::ChecksumMismatch }
+            ffi::ZSTD_ErrorCode::ZSTD_error_literals_headerWrong => { ErrorCode::LiteralsHeaderWrong }
+            ffi::ZSTD_ErrorCode::ZSTD_error_dictionary_corrupted => { ErrorCode::DictionaryCorrupted }
+            ffi::ZSTD_ErrorCode::ZSTD_error_dictionary_wrong => { ErrorCode::DictionaryWrong }
+            ffi::ZSTD_ErrorCode::ZSTD_error_dictionaryCreation_failed => { ErrorCode::DictionaryCreationFailed }
+            ffi::ZSTD_ErrorCode::ZSTD_error_parameter_unsupported => { ErrorCode::ParameterUnsupported }
+            ffi::ZSTD_ErrorCode::ZSTD_error_parameter_combination_unsupported => { ErrorCode::ParameterCombinationUnsupported }
+            ffi::ZSTD_ErrorCode::ZSTD_error_parameter_outOfBound => { ErrorCode::ParameterOutOfBound }
+            ffi::ZSTD_ErrorCode::ZSTD_error_tableLog_tooLarge => { ErrorCode::TableLogTooLarge }
+            ffi::ZSTD_ErrorCode::ZSTD_error_maxSymbolValue_tooLarge => { ErrorCode::MaxSymbolValueTooLarge }
+            ffi::ZSTD_ErrorCode::ZSTD_error_maxSymbolValue_tooSmall => { ErrorCode::MaxSymbolValueTooSmall }
+            ffi::ZSTD_ErrorCode::ZSTD_error_cannotProduce_uncompressedBlock => { ErrorCode::CannotProduceUncompressedBlock }
+            ffi::ZSTD_ErrorCode::ZSTD_error_stabilityCondition_notRespected => { ErrorCode::StabilityConditionNotRespected }
+            ffi::ZSTD_ErrorCode::ZSTD_error_stage_wrong => { ErrorCode::StageWrong }
+            ffi::ZSTD_ErrorCode::ZSTD_error_init_missing => { ErrorCode::InitMissing }
+            ffi::ZSTD_ErrorCode::ZSTD_error_memory_allocation => { ErrorCode::MemoryAllocation }
+            ffi::ZSTD_ErrorCode::ZSTD_error_workSpace_tooSmall => { ErrorCode::WorkspaceTooSmall }
+            ffi::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall => { ErrorCode::DestinationTooSmall }
+            ffi::ZSTD_ErrorCode::ZSTD_error_srcSize_wrong => { ErrorCode::SourceSizeWrong }
+            ffi::ZSTD_ErrorCode::ZSTD_error_dstBuffer_null => { ErrorCode::DestinationBufferNull }
+            ffi::ZSTD_ErrorCode::ZSTD_error_noForwardProgress_destFull => { ErrorCode::NoForwardProgressDestinationFull }
+            ffi::ZSTD_ErrorCode::ZSTD_error_noForwardProgress_inputEmpty => { ErrorCode::NoForwardProgressInputEmpty }
+            _ => { ErrorCode::Unknown }
+        };
+    }
+}
+
+implement trait Display for enum ErrorCode {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const name: string = match (this) {
+            ErrorCode::Generic => { "generic error" }
+            ErrorCode::UnknownFrameFormat => { "unknown frame format" }
+            ErrorCode::VersionUnsupported => { "unsupported format version" }
+            ErrorCode::FrameParameterUnsupported => { "unsupported frame parameter" }
+            ErrorCode::WindowTooLarge => { "window too large" }
+            ErrorCode::Corrupted => { "corrupted data" }
+            ErrorCode::ChecksumMismatch => { "checksum mismatch" }
+            ErrorCode::LiteralsHeaderWrong => { "malformed literals header" }
+            ErrorCode::DictionaryCorrupted => { "corrupted dictionary" }
+            ErrorCode::DictionaryWrong => { "wrong dictionary" }
+            ErrorCode::DictionaryCreationFailed => { "dictionary creation failed" }
+            ErrorCode::ParameterUnsupported => { "unsupported parameter" }
+            ErrorCode::ParameterCombinationUnsupported => { "unsupported parameter combination" }
+            ErrorCode::ParameterOutOfBound => { "parameter out of bounds" }
+            ErrorCode::TableLogTooLarge => { "table log too large" }
+            ErrorCode::MaxSymbolValueTooLarge => { "maximum symbol value too large" }
+            ErrorCode::MaxSymbolValueTooSmall => { "maximum symbol value too small" }
+            ErrorCode::CannotProduceUncompressedBlock => { "cannot produce an uncompressed block" }
+            ErrorCode::StabilityConditionNotRespected => { "buffer stability condition not respected" }
+            ErrorCode::StageWrong => { "operation at the wrong stage" }
+            ErrorCode::InitMissing => { "stream not initialized" }
+            ErrorCode::MemoryAllocation => { "memory allocation failed" }
+            ErrorCode::WorkspaceTooSmall => { "workspace too small" }
+            ErrorCode::DestinationTooSmall => { "destination too small" }
+            ErrorCode::SourceSizeWrong => { "source size differs from the size promised" }
+            ErrorCode::DestinationBufferNull => { "null destination buffer" }
+            ErrorCode::NoForwardProgressDestinationFull => { "no progress: destination full" }
+            ErrorCode::NoForwardProgressInputEmpty => { "no progress: input empty" }
+            ErrorCode::Unknown => { "unknown error" }
+        };
+        return f.write_str(name);
+    }
+}
+
+/// The error of every fallible call in this library.
+public type enum ZstdError with [Eq, Clone, Debug] {
+    /// zstd reported a failure: its kind and zstd's own message for it.
+    Failure(ErrorCode, String);
+    /// The data is not a zstd frame: its first bytes are neither a zstd
+    /// frame's nor a skippable frame's magic number.
+    NotAFrame;
+    /// The data ends before the frame does: the number of bytes it holds.
+    IncompleteFrame(u64);
+    /// The decompressed data is larger than the limit allowed: the limit.
+    SizeLimitExceeded(u64);
+    /// Memory for the output could not be allocated: the number of bytes asked for.
+    OutOfMemory(u64);
+    /// A compression or decompression context, or a dictionary, could not
+    /// be created.
+    CreationFailed;
+}
+
+implement enum ZstdError {
+    /// The error a zstd function's result reports, with zstd's message.
+    /// Only call this with a result `ffi::ZSTD_isError` accepted.
+    public static from_result(result: u64) -> ZstdError {
+        const message: String = String::from_str(Str::new(ffi::ZSTD_getErrorName(result) as string));
+        return ZstdError::Failure(ErrorCode::from_result(result), message);
+    }
+
+    /// `Ok` with a zstd function's result when it is not an error code,
+    /// and the error it reports when it is.
+    public static check(result: u64) -> Result<u64, ZstdError> {
+        if (ffi::ZSTD_isError(result) != 0) {
+            return Result::Err(ZstdError::from_result(result));
+        }
+        return Result::Ok(result);
+    }
+
+    /// The kind of failure zstd reported, or `None` when the error is this
+    /// library's own (a size limit, an incomplete frame).
+    public code(&this) -> Option<ErrorCode> {
+        return match (this) {
+            ZstdError::Failure(code, _) => { Option::Some(code) }
+            _ => { Option::None }
+        };
+    }
+
+    /// Whether the input, not the program, is at fault: the data is damaged,
+    /// cut short, not zstd at all, or needs a dictionary other than the one
+    /// given.
+    public is_corrupt_input(&this) -> boolean {
+        return match (this) {
+            ZstdError::NotAFrame => { true }
+            ZstdError::IncompleteFrame(_) => { true }
+            ZstdError::Failure(code, _) => {
+                match (code) {
+                    ErrorCode::UnknownFrameFormat => { true }
+                    ErrorCode::VersionUnsupported => { true }
+                    ErrorCode::FrameParameterUnsupported => { true }
+                    ErrorCode::Corrupted => { true }
+                    ErrorCode::ChecksumMismatch => { true }
+                    ErrorCode::LiteralsHeaderWrong => { true }
+                    ErrorCode::DictionaryWrong => { true }
+                    ErrorCode::SourceSizeWrong => { true }
+                    _ => { false }
+                }
+            }
+            _ => { false }
+        };
+    }
+
+    /// The `IoErrorKind` this error is reported as by the streaming
+    /// readers and writers: `InvalidData` for damaged or truncated input,
+    /// `OutOfMemory` for a failed allocation, `Other` for the rest.
+    public io_kind(&this) -> IoErrorKind {
+        if (this.is_corrupt_input()) {
+            return IoErrorKind::InvalidData;
+        }
+        if (this.code() == Option::Some(ErrorCode::MemoryAllocation)) {
+            return IoErrorKind::OutOfMemory;
+        }
+        return match (this) {
+            ZstdError::OutOfMemory(_) => { IoErrorKind::OutOfMemory }
+            _ => { IoErrorKind::Other }
+        };
+    }
+}
+
+implement trait Display for enum ZstdError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this) {
+            ZstdError::Failure(code, message) => { f.write(f"{message} ({code})") }
+            ZstdError::NotAFrame => { f.write_str("the data is not a zstd frame") }
+            ZstdError::IncompleteFrame(length) => { f.write(f"the data ends inside a frame, after {length} bytes") }
+            ZstdError::SizeLimitExceeded(limit) => { f.write(f"the decompressed data is larger than the limit of {limit} bytes") }
+            ZstdError::OutOfMemory(size) => { f.write(f"could not allocate {size} bytes for the output") }
+            ZstdError::CreationFailed => { f.write_str("zstd could not allocate a context or dictionary") }
+        };
+    }
+}
+
+implement trait Error for enum ZstdError { }

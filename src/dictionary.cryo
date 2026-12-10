@@ -1,0 +1,194 @@
+///! Dictionaries: shared history that small, similar inputs (records,
+///! messages, documents of one kind) are compressed against, so each one
+///! compresses far better than it would alone.
+///!
+///! A dictionary is trained from samples with `train_dictionary`, kept as
+///! bytes, and prepared once for each direction: a `CompressionDictionary`
+///! (at a compression level) and a `DecompressionDictionary`. Prepared
+///! dictionaries are read-only and shared: cloning one is cheap, and any
+///! number of compressors, on any number of threads, may use the same one.
+///!
+///! ```cryo
+///! import Zstd::{ CompressionDictionary, Compressor, DecompressionDictionary, Decompressor, ZstdError };
+///! import std::collections::array::{ Array };
+///! import std::core::slice::{ Slice };
+///!
+///! function round_trip_with_dictionary(samples: &Array<Array<u8>>, record: &Slice<u8>) -> Result<Array<u8>, ZstdError> {
+///!     const trained: Array<u8> = Zstd::train_dictionary(samples, 16 * 1024)?;
+///!     const for_compression: CompressionDictionary = CompressionDictionary::new(trained.as_slice(), 3)?;
+///!     const for_decompression: DecompressionDictionary = DecompressionDictionary::new(trained.as_slice())?;
+///!
+///!     mut compressor: Compressor = Compressor::new()?;
+///!     compressor.use_dictionary(&for_compression)?;
+///!     const compressed: Array<u8> = compressor.compress(record)?;
+///!
+///!     mut decompressor: Decompressor = Decompressor::new()?;
+///!     decompressor.use_dictionary(&for_decompression)?;
+///!     return decompressor.decompress(compressed.as_slice());
+///! }
+///! ```
+
+namespace Zstd::dictionary;
+
+import std::alloc::arc::{ Arc };
+import std::collections::array::{ Array };
+import std::core::slice::{ Slice };
+
+import Zstd::ffi;
+import Zstd::error::{ ZstdError };
+
+/// The prepared compression dictionary that `CompressionDictionary` shares;
+/// it frees zstd's copy when the last holder drops it.
+public type struct CompressionDictionaryHandle {
+    private pointer: mut ffi::ZSTD_CDict*;
+
+    /// zstd's prepared dictionary, for the raw interface. It stays valid
+    /// while this handle lives.
+    public as_raw(&this) -> const ffi::ZSTD_CDict* {
+        return this.pointer as const ffi::ZSTD_CDict*;
+    }
+}
+
+implement trait Drop for struct CompressionDictionaryHandle {
+    drop(mut &this) -> void {
+        if (this.pointer != null) {
+            ffi::ZSTD_freeCDict(this.pointer);
+            this.pointer = null;
+        }
+    }
+}
+
+/// A dictionary prepared for compression at one level: the work of
+/// digesting it is done once, here, rather than for every frame.
+public type struct CompressionDictionary {
+    private handle: Arc<CompressionDictionaryHandle>;
+
+    /// Prepare `dictionary` (as `train_dictionary` writes it, or any bytes
+    /// to be used as raw shared content) for compression at `level`. The
+    /// bytes are copied.
+    public static new(dictionary: &Slice<u8>, level: i32) -> Result<CompressionDictionary, ZstdError> {
+        const pointer: mut ffi::ZSTD_CDict* = ffi::ZSTD_createCDict(dictionary.as_pointer() as const void*,
+                                                                    dictionary.length() as u64, level);
+        if (pointer == null) {
+            return Result::Err(ZstdError::CreationFailed);
+        }
+        return Result::Ok(CompressionDictionary {
+            handle: Arc::new(CompressionDictionaryHandle { pointer: pointer })
+        });
+    }
+
+    /// Another holder of the same prepared dictionary.
+    public share(&this) -> CompressionDictionary {
+        return CompressionDictionary { handle: this.handle.clone() };
+    }
+
+    /// The dictionary's ID, written into the frames compressed with it; 0
+    /// when it has none (raw content).
+    public id(&this) -> u32 {
+        return ffi::ZSTD_getDictID_fromCDict(this.as_raw());
+    }
+
+    /// The memory zstd holds for it, in bytes.
+    public memory_size(&this) -> u64 {
+        return ffi::ZSTD_sizeof_CDict(this.as_raw());
+    }
+
+    /// zstd's prepared dictionary, for the raw interface. It stays valid
+    /// while this dictionary, or a share of it, lives.
+    public as_raw(&this) -> const ffi::ZSTD_CDict* {
+        return this.handle.get_reference().as_raw();
+    }
+}
+
+/// The prepared decompression dictionary that `DecompressionDictionary`
+/// shares; it frees zstd's copy when the last holder drops it.
+public type struct DecompressionDictionaryHandle {
+    private pointer: mut ffi::ZSTD_DDict*;
+
+    /// zstd's prepared dictionary, for the raw interface. It stays valid
+    /// while this handle lives.
+    public as_raw(&this) -> const ffi::ZSTD_DDict* {
+        return this.pointer as const ffi::ZSTD_DDict*;
+    }
+}
+
+implement trait Drop for struct DecompressionDictionaryHandle {
+    drop(mut &this) -> void {
+        if (this.pointer != null) {
+            ffi::ZSTD_freeDDict(this.pointer);
+            this.pointer = null;
+        }
+    }
+}
+
+/// A dictionary prepared for decompression.
+public type struct DecompressionDictionary {
+    private handle: Arc<DecompressionDictionaryHandle>;
+
+    /// Prepare `dictionary` for decompression. The bytes are copied.
+    public static new(dictionary: &Slice<u8>) -> Result<DecompressionDictionary, ZstdError> {
+        const pointer: mut ffi::ZSTD_DDict* = ffi::ZSTD_createDDict(dictionary.as_pointer() as const void*,
+                                                                    dictionary.length() as u64);
+        if (pointer == null) {
+            return Result::Err(ZstdError::CreationFailed);
+        }
+        return Result::Ok(DecompressionDictionary {
+            handle: Arc::new(DecompressionDictionaryHandle { pointer: pointer })
+        });
+    }
+
+    /// Another holder of the same prepared dictionary.
+    public share(&this) -> DecompressionDictionary {
+        return DecompressionDictionary { handle: this.handle.clone() };
+    }
+
+    /// The dictionary's ID; 0 when it has none (raw content).
+    public id(&this) -> u32 {
+        return ffi::ZSTD_getDictID_fromDDict(this.as_raw());
+    }
+
+    /// The memory zstd holds for it, in bytes.
+    public memory_size(&this) -> u64 {
+        return ffi::ZSTD_sizeof_DDict(this.as_raw());
+    }
+
+    /// zstd's prepared dictionary, for the raw interface. It stays valid
+    /// while this dictionary, or a share of it, lives.
+    public as_raw(&this) -> const ffi::ZSTD_DDict* {
+        return this.handle.get_reference().as_raw();
+    }
+}
+
+/// Train a dictionary of at most `max_size` bytes from `samples`, inputs
+/// like the ones it will compress. zstd suggests about 100 times as many
+/// sample bytes as the dictionary's size, and a size around 100 KiB. It
+/// fails with `ErrorCode::SourceSizeWrong` when there are too few sample
+/// bytes to train on, and `ErrorCode::DictionaryCreationFailed` when the
+/// samples hold nothing to learn.
+public function train_dictionary(samples: &Array<Array<u8>>, max_size: i64) -> Result<Array<u8>, ZstdError> {
+    mut joined: Array<u8> = Array::new();
+    mut sizes: Array<u64> = Array::with_capacity(samples.length());
+    for (sample in samples.iterate_references()) {
+        match (joined.try_append(sample.as_slice())) {
+            Result::Ok(_) => { }
+            Result::Err(_) => { return Result::Err(ZstdError::OutOfMemory((joined.length() + sample.length()) as u64)); }
+        }
+        sizes.push(sample.length() as u64);
+    }
+    mut dictionary: Array<u8> = Array::new();
+    match (dictionary.try_resize(max_size, 0)) {
+        Result::Ok(_) => { }
+        Result::Err(_) => { return Result::Err(ZstdError::OutOfMemory(max_size as u64)); }
+    }
+    const written: u64 = ZstdError::check(ffi::ZDICT_trainFromBuffer(dictionary.as_mutable_pointer() as mut void*, max_size as u64,
+                                                                    joined.as_pointer() as const void*, sizes.as_pointer(),
+                                                                    sizes.length() as u32))?;
+    dictionary.truncate(written as i64);
+    return Result::Ok(dictionary);
+}
+
+/// The ID a dictionary's bytes declare, or 0 when they are raw content
+/// rather than a dictionary `train_dictionary` (or zstd's tools) wrote.
+public function dictionary_id(dictionary: &Slice<u8>) -> u32 {
+    return ffi::ZSTD_getDictID_fromDict(dictionary.as_pointer() as const void*, dictionary.length() as u64);
+}

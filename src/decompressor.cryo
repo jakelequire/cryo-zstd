@@ -1,0 +1,252 @@
+///! `Decompressor`: a decompression context, kept and reused.
+///!
+///! Like a `Compressor`, a context is costly to make and cheap to reuse,
+///! holds its settings (a dictionary, the largest window it accepts), and
+///! is used by one caller at a time.
+///!
+///! Compressed data from outside the program says how large it will be, but
+///! cannot be trusted to: `decompress_with_limit` stops at a size the caller
+///! chooses, so a small input cannot make the program allocate without end.
+///!
+///! ```cryo
+///! import Zstd::{ Decompressor, ZstdError };
+///! import std::collections::array::{ Array };
+///! import std::core::slice::{ Slice };
+///!
+///! // At most 1 MiB, whatever the frame claims.
+///! function read_upload(body: &Slice<u8>) -> Result<Array<u8>, ZstdError> {
+///!     mut decompressor: Decompressor = Decompressor::new()?;
+///!     return decompressor.decompress_with_limit(body, 1024 * 1024);
+///! }
+///! ```
+
+namespace Zstd::decompressor;
+
+import std::collections::array::{ Array };
+import std::core::option::{ Option };
+import std::core::slice::{ Slice };
+
+import Zstd::ffi;
+import Zstd::error::{ ZstdError };
+import Zstd::dictionary::{ DecompressionDictionary };
+
+/// The most output `decompress` allocates up front from a frame's own
+/// claim of its size; past it the output grows as it is filled, so a frame
+/// that lies about its size costs no more than its real content.
+private const LARGEST_FIRST_ALLOCATION: u64 = 64 * 1024 * 1024;
+
+/// The output allocated first for data whose size is not recorded.
+private const SMALLEST_ALLOCATION: u64 = 64 * 1024;
+
+/// The largest output an `Array<u8>` can hold.
+private const UNLIMITED: u64 = 9223372036854775807;
+
+/// A decompression context: settings and working memory, reused for every
+/// input decompressed with it. Freed when dropped.
+public type struct Decompressor {
+    private context: mut ffi::ZSTD_DCtx*;
+    private dictionary: Option<DecompressionDictionary>;
+
+    /// A context with no dictionary, accepting windows up to 2^27 bytes
+    /// (128 MiB), as zstd does by default.
+    public static new() -> Result<Decompressor, ZstdError> {
+        const context: mut ffi::ZSTD_DCtx* = ffi::ZSTD_createDCtx();
+        if (context == null) {
+            return Result::Err(ZstdError::CreationFailed);
+        }
+        return Result::Ok(Decompressor { context: context, dictionary: Option::None });
+    }
+
+    // ---- settings --------------------------------------------------------
+
+    /// Set a raw zstd decompression parameter, for one this type has no
+    /// setter for.
+    public set_parameter(mut &this, parameter: ffi::ZSTD_dParameter, value: i32) -> Result<(), ZstdError> {
+        ZstdError::check(ffi::ZSTD_DCtx_setParameter(this.context, parameter, value))?;
+        return Result::Ok(());
+    }
+
+    /// The largest window a frame may use, as a power of two (10 to 31 on
+    /// 64-bit); a frame that needs more fails with `ErrorCode::WindowTooLarge`.
+    /// The window is memory the decompressor must hold, so this bounds what
+    /// one frame can make it allocate. 0 restores the default, 27.
+    public set_window_log_max(mut &this, log: i32) -> Result<(), ZstdError> {
+        return this.set_parameter(ffi::ZSTD_dParameter::ZSTD_d_windowLogMax, log);
+    }
+
+    /// Decompress every following frame with `dictionary`, given as bytes,
+    /// which are copied. To share one dictionary among many contexts,
+    /// prepare it once as a `DecompressionDictionary` and `use_dictionary`.
+    public load_dictionary(mut &this, dictionary: &Slice<u8>) -> Result<(), ZstdError> {
+        ZstdError::check(ffi::ZSTD_DCtx_loadDictionary(this.context, dictionary.as_pointer() as const void*,
+                                                       dictionary.length() as u64))?;
+        this.dictionary = Option::None;
+        return Result::Ok(());
+    }
+
+    /// Decompress every following frame with the prepared `dictionary`.
+    /// The context keeps a share of it, so it may be dropped by the caller.
+    public use_dictionary(mut &this, dictionary: &DecompressionDictionary) -> Result<(), ZstdError> {
+        ZstdError::check(ffi::ZSTD_DCtx_refDDict(this.context, dictionary.as_raw()))?;
+        this.dictionary = Option::Some(dictionary.share());
+        return Result::Ok(());
+    }
+
+    /// Decompress the following frames without a dictionary.
+    public clear_dictionary(mut &this) -> Result<(), ZstdError> {
+        ZstdError::check(ffi::ZSTD_DCtx_loadDictionary(this.context, null, 0))?;
+        this.dictionary = Option::None;
+        return Result::Ok(());
+    }
+
+    // ---- decompressing ---------------------------------------------------
+
+    /// Decompress `data`: one frame, or several one after another (their
+    /// contents joined), skipping skippable frames.
+    public decompress(mut &this, data: &Slice<u8>) -> Result<Array<u8>, ZstdError> {
+        return this.decompress_with_limit(data, UNLIMITED);
+    }
+
+    /// Decompress `data` as `decompress` does, failing with
+    /// `ZstdError::SizeLimitExceeded` as soon as the output would be larger
+    /// than `limit` bytes.
+    public decompress_with_limit(mut &this, data: &Slice<u8>, limit: u64) -> Result<Array<u8>, ZstdError> {
+        this.reset_frame();
+        // One byte past the limit is room enough to see it crossed.
+        mut ceiling: u64 = limit;
+        if (limit < UNLIMITED) {
+            ceiling = limit + 1;
+        }
+
+        const claimed: u64 = ffi::ZSTD_getFrameContentSize(data.as_pointer() as const void*, data.length() as u64);
+        mut first: u64 = SMALLEST_ALLOCATION;
+        if (claimed != ffi::ZSTD_CONTENTSIZE_UNKNOWN && claimed != ffi::ZSTD_CONTENTSIZE_ERROR) {
+            first = claimed;
+            if (first > LARGEST_FIRST_ALLOCATION) {
+                first = LARGEST_FIRST_ALLOCATION;
+            }
+        }
+        if (first > ceiling) {
+            first = ceiling;
+        }
+
+        mut output: Array<u8> = Array::new();
+        match (output.try_resize(first as i64, 0)) {
+            Result::Ok(_) => { }
+            Result::Err(_) => { return Result::Err(ZstdError::OutOfMemory(first)); }
+        }
+        mut input: ffi::ZSTD_inBuffer_s = ffi::ZSTD_inBuffer_s {
+            src: data.as_pointer() as const void*,
+            size: data.length() as u64,
+            pos: 0
+        };
+        mut produced: u64 = 0;
+        loop {
+            mut target: ffi::ZSTD_outBuffer_s = ffi::ZSTD_outBuffer_s {
+                dst: output.as_mutable_pointer() as mut void*,
+                size: output.length() as u64,
+                pos: produced
+            };
+            const remaining: u64 = ffi::ZSTD_decompressStream(this.context, &target, &input);
+            if (ffi::ZSTD_isError(remaining) != 0) {
+                this.reset_frame();
+                return Result::Err(ZstdError::from_result(remaining));
+            }
+            produced = target.pos;
+            if (input.pos == input.size && remaining == 0) {
+                break;
+            }
+            if (target.pos < target.size) {
+                // There was room to spare, so zstd stopped for want of input.
+                if (input.pos == input.size) {
+                    this.reset_frame();
+                    return Result::Err(ZstdError::IncompleteFrame(input.size));
+                }
+                continue;
+            }
+            // The output is full and there is more to come.
+            const size: u64 = output.length() as u64;
+            if (size >= ceiling) {
+                this.reset_frame();
+                return Result::Err(ZstdError::SizeLimitExceeded(limit));
+            }
+            mut grown: u64 = size * 2;
+            if (grown < SMALLEST_ALLOCATION) {
+                grown = SMALLEST_ALLOCATION;
+            }
+            if (grown > ceiling) {
+                grown = ceiling;
+            }
+            match (output.try_resize(grown as i64, 0)) {
+                Result::Ok(_) => { }
+                Result::Err(_) => {
+                    this.reset_frame();
+                    return Result::Err(ZstdError::OutOfMemory(grown));
+                }
+            }
+        }
+        if (produced > limit) {
+            return Result::Err(ZstdError::SizeLimitExceeded(limit));
+        }
+        output.truncate(produced as i64);
+        output.shrink_to_fit();
+        return Result::Ok(output);
+    }
+
+    /// Decompress `data` into the start of `output`, and return the number
+    /// of bytes written. Fails with `ErrorCode::DestinationTooSmall` when
+    /// they do not fit; `Zstd::frame_content_size` says how many to expect
+    /// when the frame records it.
+    public decompress_into(mut &this, data: &Slice<u8>, output: mut &Slice<u8>) -> Result<i64, ZstdError> {
+        const written: u64 = ZstdError::check(ffi::ZSTD_decompressDCtx(this.context, output.as_mutable_pointer() as mut void*,
+                                                                        output.length() as u64, data.as_pointer() as const void*,
+                                                                        data.length() as u64))?;
+        return Result::Ok(written as i64);
+    }
+
+    /// One step of streaming decompression, for the raw interface: consume
+    /// from `input`, write to `output`, and advance both positions. Returns
+    /// 0 when a frame is complete and flushed, otherwise a hint of how much
+    /// more input the frame needs.
+    public decompress_stream(mut &this, output: mut &ffi::ZSTD_outBuffer_s, input: mut &ffi::ZSTD_inBuffer_s) -> Result<u64, ZstdError> {
+        const remaining: u64 = ffi::ZSTD_decompressStream(this.context, output, input);
+        if (ffi::ZSTD_isError(remaining) != 0) {
+            this.reset_frame();
+            return Result::Err(ZstdError::from_result(remaining));
+        }
+        return Result::Ok(remaining);
+    }
+
+    /// Abandon the frame in progress, if any, keeping the settings and the
+    /// dictionary.
+    public reset_frame(mut &this) -> void {
+        ffi::ZSTD_DCtx_reset(this.context, ffi::ZSTD_ResetDirective::ZSTD_reset_session_only);
+    }
+
+    /// Abandon the frame in progress and return every setting to its
+    /// default, dropping the dictionary.
+    public reset(mut &this) -> void {
+        ffi::ZSTD_DCtx_reset(this.context, ffi::ZSTD_ResetDirective::ZSTD_reset_session_and_parameters);
+        this.dictionary = Option::None;
+    }
+
+    /// The memory the context holds, in bytes.
+    public memory_size(&this) -> u64 {
+        return ffi::ZSTD_sizeof_DCtx(this.context as const ffi::ZSTD_DCtx*);
+    }
+
+    /// zstd's context, for the raw interface. It stays valid while this
+    /// decompressor lives.
+    public as_raw(mut &this) -> mut ffi::ZSTD_DCtx* {
+        return this.context;
+    }
+}
+
+implement trait Drop for struct Decompressor {
+    drop(mut &this) -> void {
+        if (this.context != null) {
+            ffi::ZSTD_freeDCtx(this.context);
+            this.context = null;
+        }
+    }
+}
