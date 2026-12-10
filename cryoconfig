@@ -1,0 +1,12 @@
+[project]
+project_name = "cryo-zstd"
+output_dir = "build"
+
+[lib]
+name = "cryo-zstd"
+source_dir = "src"
+version = "0.1.0"
+
+[compiler]
+
+[dependencies]

@@ -1,0 +1,10 @@
+///! The `cryo-zstd` library.  A program that depends on it imports
+///! `cryo_zstd`, the namespace this file declares; every other file of
+///! the library declares a namespace below it (`cryo_zstd::<name>`).
+
+namespace cryo_zstd;
+
+/// The sum of `a` and `b`.
+public function add(a: int, b: int) -> int {
+    return a + b;
+}
