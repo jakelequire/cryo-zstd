@@ -17,3 +17,11 @@ static = ["native/linux/libzstd.a"]
 system = ["pthread"]
 
 [dependencies]
+
+[package]
+description = "Zstandard compression from Cryo: a safe, typed layer over the zstd C library."
+keywords = ["zstd", "zstandard"]
+categories = ["compression", "ffi"]
+license = "MIT"
+repository = "https://github.com/jakelequire/cryo-zstd"
+cryo = ">=1.0.0"
