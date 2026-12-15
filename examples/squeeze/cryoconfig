@@ -5,4 +5,4 @@ entry_point = "src/main.cryo"
 output_dir = "build"
 
 [dependencies]
-cryo-zstd = { path = "../..", version = "0.1" }
+cryo-zstd = { path = "../..", version = "0.2" }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+- zstd comes from the system when it has one, and otherwise from its source,
+  which ships in `native/zstd` and is compiled on the first build: the
+  prebuilt archives are gone. `[native.zstd] use = "bundled"` in a program's
+  cryoconfig asks for the shipped version, 1.6.0, whatever the system has.
+- Needs Cryo 1.1.0.
+
 ## 0.1.0
 
 The first release.

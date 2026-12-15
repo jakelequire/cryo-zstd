@@ -38,7 +38,7 @@ in or by a `path` on this machine, with the versions accepted:
 
 ```ini
 [dependencies]
-cryo-zstd = { git = "https://github.com/jakelequire/cryo-zstd", version = "0.1" }
+cryo-zstd = { git = "https://github.com/jakelequire/cryo-zstd", version = "0.2" }
 ```
 
 and import it by its namespace, `Zstd`:
@@ -49,17 +49,22 @@ import Zstd::{ Compressor, Decoder, Decompressor, Encoder, ZstdError };
 
 ### The zstd library it links
 
-zstd 1.6.0 is built into the library: a static archive for each platform
-ships in `native/`, the same version with the same options (worker threads
-included), so there is nothing to install and every platform writes the
-same frames. `native/README.md` says how the archives are built.
+The system's, when it has one (`libzstd-dev` on Debian and Ubuntu,
+`mingw-w64-x86_64-zstd` in MSYS2). Otherwise the build compiles zstd 1.6.0,
+whose source ships in `native/zstd`, worker threads included; the result is
+kept in the machine's package cache, so it is compiled once. There is nothing
+to install.
 
-| Platform | Archive |
-| --- | --- |
-| Windows, x86-64 (`x86_64-pc-windows-gnu`) | `native/windows/libzstd.a` |
-| Linux, x86-64 (`x86_64-pc-linux-gnu`) | `native/linux/libzstd.a` |
+Versions of zstd write different frames for the same input, and all read each
+other's. A program that wants the same version on every machine asks for the
+shipped source in its cryoconfig:
 
-The library needs Cryo 1.0.0 or later, on Windows or Linux (x86-64).
+```ini
+[native.zstd]
+use = "bundled"
+```
+
+The library needs Cryo 1.1.0 or later, on Windows or Linux (x86-64).
 
 `Zstd::zstd_version()` says which version a program is running with.
 
@@ -211,11 +216,11 @@ cd examples/squeeze && cryo build
 
 The tests include frames written by zstd's own tools, from its release's
 test data, in `tests/data/`. `native/README.md` says where `src/ffi.cryo`
-and the shipped archives come from and how to update them to a new zstd
-release.
+and the bundled source come from and how to update them to a new zstd
+release. The tests run on the bundled source.
 
 ## License
 
-MIT; see `LICENSE`. The zstd library built into `native/` is © Meta
+MIT; see `LICENSE`. The zstd source in `native/zstd` is © Meta
 Platforms, Inc. and affiliates, under the BSD license in
-`native/LICENSE-zstd`; so are the test frames in `tests/data/`.
+`native/zstd/LICENSE`; so are the test frames in `tests/data/`.

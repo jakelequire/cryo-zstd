@@ -5,15 +5,25 @@ output_dir = "build"
 [lib]
 name = "cryo-zstd"
 source_dir = "src"
-version = "0.1.1"
+version = "0.2.0"
 
 [compiler]
 
-[link.windows]
-static = ["native/windows/libzstd.a"]
+# zstd: the system's copy, or the source in native/zstd. `use` is read when
+# this library is the program being built, so its tests run on the bundled
+# copy; a program that depends on it makes its own choice.
+[native.zstd]
+headers = ["zstd.h", "zdict.h", "zstd_errors.h"]
+system = "zstd"
+use = "bundled"
+
+[native.zstd.bundled]
+source_dir = "native/zstd"
+files = ["lib/common/*.c", "lib/compress/*.c", "lib/decompress/*.c", "lib/decompress/*.S", "lib/dictBuilder/*.c"]
+include_dirs = ["lib", "lib/common"]
+defines = ["NDEBUG", "XXH_NAMESPACE=ZSTD_", "DEBUGLEVEL=0", "ZSTD_LEGACY_SUPPORT=0", "ZSTD_MULTITHREAD"]
 
 [link.unix]
-static = ["native/linux/libzstd.a"]
 system = ["pthread"]
 
 [dependencies]
@@ -24,4 +34,4 @@ keywords = ["zstd", "zstandard"]
 categories = ["compression", "ffi"]
 license = "MIT"
 repository = "https://github.com/jakelequire/cryo-zstd"
-cryo = ">=1.0.0"
+cryo = ">=1.1.0"
